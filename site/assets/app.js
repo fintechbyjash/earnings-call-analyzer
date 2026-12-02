@@ -245,7 +245,7 @@ function home() {
     const box = $("#ready");
     if (!box || !r?.companies?.length) return;
     box.innerHTML = `<span class="note" style="align-self:center">Ready to open instantly:</span>` + r.companies.map((c) =>
-      `<button class="chip" data-t="${esc(c.ticker)}">${esc(c.ticker)}${c.calls ? `<span>${c.calls} call${c.calls === 1 ? "" : "s"}</span>` : ""}</button>`).join("");
+      `<button class="chip" data-t="${esc(c.ticker)}">${esc(c.ticker)}${c.calls ? `<span>${c.calls} report${c.calls === 1 ? "" : "s"}</span>` : ""}</button>`).join("");
     box.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => open(b.dataset.t)));
   }).catch(() => {});
   q.focus();

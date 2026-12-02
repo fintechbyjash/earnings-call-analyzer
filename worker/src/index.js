@@ -304,14 +304,15 @@ async function verifyGitHubOidc(req, env) {
 
 // ------------------------------------------------------------------ what's already analyzed
 async function ready(env, ctx) {
-  const key = new Request("https://cache.local/ready-v1");
+  const key = new Request("https://cache.local/ready-v2");
   const hit = await caches.default.match(key);
   if (hit) return hit.json();
   if (!env.CACHE) return { companies: [] };
-  const [earn, sums] = await Promise.all([env.CACHE.list({ prefix: "earn:", limit: 200 }), env.CACHE.list({ prefix: "sum:", limit: 1000 })]);
-  const calls = {};
-  for (const k of sums.keys) { const t = k.name.split(":")[1]; calls[t] = (calls[t] || 0) + 1; }
-  const companies = earn.keys.map((k) => k.name.slice(5)).map((t) => ({ ticker: t, calls: calls[t] || 0 }))
+  const [earn, sums, rsums] = await Promise.all([env.CACHE.list({ prefix: "earn:", limit: 200 }), env.CACHE.list({ prefix: "sum:", limit: 1000 }),
+    env.CACHE.list({ prefix: "rsum:", limit: 1000 })]);
+  const calls = {}, tickers = new Set(earn.keys.map((k) => k.name.slice(5)));
+  for (const k of [...sums.keys, ...rsums.keys]) { const t = k.name.split(":")[1]; calls[t] = (calls[t] || 0) + 1; tickers.add(t); }
+  const companies = [...tickers].map((t) => ({ ticker: t, calls: calls[t] || 0 }))
     .sort((a, b) => b.calls - a.calls || (a.ticker < b.ticker ? -1 : 1)).slice(0, 16);
   const body = { companies };
   ctx.waitUntil(caches.default.put(key, new Response(JSON.stringify(body), { headers: { "Cache-Control": "public, max-age=300" } })));
