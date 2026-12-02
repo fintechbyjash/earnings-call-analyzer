@@ -5,10 +5,10 @@ run-name: "Fetch ${{ inputs.kind }} ${{ inputs.ticker }} ${{ inputs.q }}"
 on:
   workflow_dispatch:
     inputs:
-      kind: { description: "earnings or transcript", required: true }
+      kind: { description: "earnings, transcript or release", required: true }
       ticker: { required: true }
       q: { description: "fiscal quarter, e.g. 2025Q3", required: false, default: "" }
-      cq: { description: "calendar-quarter fallback", required: false, default: "" }
+      cq: { description: "other quarter labels to try; for a release, CIK/accession", required: false, default: "" }
 
 permissions:
   contents: read
@@ -24,6 +24,7 @@ jobs:
       - name: Fetch and store
         env:
           ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          SEC_USER_AGENT: ${{ vars.SEC_USER_AGENT }}
           KIND: ${{ inputs.kind }}
           TICKER: ${{ inputs.ticker }}
           Q: ${{ inputs.q }}

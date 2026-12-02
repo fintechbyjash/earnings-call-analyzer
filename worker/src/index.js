@@ -210,7 +210,7 @@ async function dispatch(env, inputs) {
   if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
   const jobKey = `job:${inputs.kind}:${inputs.ticker}:${inputs.q || ""}`;
   if (await kget(env, jobKey)) return { status: "queued" };
-  const cost = 1 + (inputs.cq ? inputs.cq.split(",").length : 0);   // worst case: every label is tried
+  const cost = inputs.kind === "release" ? 0 : 1 + (inputs.cq ? inputs.cq.split(",").length : 0);   // worst case: every label is tried; SEC is free
   let okQuota = true;
   for (let i = 0; i < cost && okQuota; i++) okQuota = await bump(env, `avc:${today()}`, AV_DAILY);
   if (!okQuota)
@@ -268,6 +268,19 @@ async function store(req, env) {
     await kdel(env, `err:call:${t}:${q}`);
     return { ok: true, turns: turns.length };
   }
+  if (b.kind === "release") {
+    const q = String(b.q || "").toUpperCase();
+    if (!QUARTER.test(q)) throw httpErr(400, "Bad quarter.");
+    await kdel(env, `job:release:${t}:${q}`);
+    if (b.error) { await kput(env, `err:rcall:${t}:${q}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
+    const d = b.data || {};
+    const turns = (d.transcript || []).map((x) => ({ speaker: "Press release", title: String(x.title || "").slice(0, 200), content: String(x.content || "").trim() })).filter((x) => x.content);
+    if (!turns.length) { await kput(env, `rnone:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
+    await kput(env, `rel:${t}:${q}`, JSON.stringify({ symbol: t, quarter: q, kind: "release", form: d.form || "8-K", url: d.url || "",
+      source: "SEC EDGAR earnings press release", fetched: new Date().toISOString(), turns }));
+    await kdel(env, `err:rcall:${t}:${q}`);
+    return { ok: true, turns: turns.length };
+  }
   throw httpErr(400, "Unknown kind.");
 }
 
@@ -314,25 +327,32 @@ async function call(req, url, env, ctx) {
   const alt = alts.filter((a) => a !== q).join(",");
   const wantSummary = url.searchParams.get("summary") !== "0";
   if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
+  // src=release: the company's earnings press release from its SEC filing (ref = CIK/accession), for companies
+  // or quarters without a call transcript. Same pipeline, its own storage keys.
+  const release = url.searchParams.get("src") === "release";
+  const ref = url.searchParams.get("ref") || "";
+  if (release && !/^\d{1,10}\/\d{10}-\d{2}-\d{6}$/.test(ref)) throw httpErr(400, "Bad filing reference.");
+  const P = release ? { tr: "rel", sum: "rsum", none: "rnone", job: "release", err: "rcall" } : { tr: "tr", sum: "sum", none: "none2", job: "transcript", err: "call" };
 
-  let tr = await kget(env, `tr:${t}:${q}`, "json");
+  let tr = await kget(env, `${P.tr}:${t}:${q}`, "json");
   if (!tr && url.searchParams.get("cached") === "1") return { status: "not_cached", ticker: t, quarter: q };   // never spends quota
   if (!tr) {
-    if (await kget(env, `none2:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
-    await failure(env, `call:${t}:${q}`);
-    if (await kget(env, `job:transcript:${t}:${q}`)) return { status: "queued", ticker: t, quarter: q };
+    if (await kget(env, `${P.none}:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
+    await failure(env, `${P.err}:${t}:${q}`);
+    if (await kget(env, `job:${P.job}:${t}:${q}`)) return { status: "queued", ticker: t, quarter: q };
     const ip = req.headers.get("CF-Connecting-IP") || "x";
     if (!(await bump(env, `ip:${ip}:${new Date().toISOString().slice(0, 13)}`, PER_IP_HOURLY, 7200)))
       throw httpErr(429, "You've opened a lot of new calls this hour. Try again in a bit; analyzed calls still open.", "ip_limit");
-    return { ...(await dispatch(env, { kind: "transcript", ticker: t, q, cq: alt })), ticker: t, quarter: q };
+    const inputs = release ? { kind: "release", ticker: t, q, cq: ref } : { kind: "transcript", ticker: t, q, cq: alt };
+    return { ...(await dispatch(env, inputs)), ticker: t, quarter: q };
   }
 
-  let summary = await kget(env, `sum:${t}:${q}`, "json");
+  let summary = await kget(env, `${P.sum}:${t}:${q}`, "json");
   let summaryError = null;
   if (!summary && wantSummary && url.searchParams.get("cached") !== "1") {
     try {
       summary = await summarize(env, t, q, tr);
-      await kput(env, `sum:${t}:${q}`, JSON.stringify(summary));
+      await kput(env, `${P.sum}:${t}:${q}`, JSON.stringify(summary));
     } catch (e) { summaryError = { message: e.message, code: e.code || null }; }
   }
   return { status: "ok", ticker: t, quarter: q, transcript: tr, summary, summaryError };
@@ -349,7 +369,7 @@ async function summarize(env, t, q, tr) {
   const text = tr.turns.map((x, i) => `[${i}] ${x.speaker}${x.title ? ` (${x.title})` : ""}: ${x.content}`).join("\n\n");
   const body = {
     systemInstruction: { parts: [{ text: PROMPT }] },
-    contents: [{ role: "user", parts: [{ text: `Company ticker: ${t}. Fiscal quarter: ${q}.\n\nTRANSCRIPT (each turn starts with its index in brackets):\n\n${text}` }] }],
+    contents: [{ role: "user", parts: [{ text: `Company ticker: ${t}. Fiscal quarter: ${q}.\n\n${tr.kind === "release" ? "EARNINGS PRESS RELEASE (no call was transcribed; Q&A does not apply, return an empty qa list). Each passage" : "TRANSCRIPT (each turn"} starts with its index in brackets):\n\n${text}` }] }],
     generationConfig: { temperature: 0, responseMimeType: "application/json", responseSchema: SCHEMA, maxOutputTokens: 16384 },
   };
   let last = null;

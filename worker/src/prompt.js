@@ -2,7 +2,7 @@
 // against the transcript (site/assets/core.js -> verifySummary), so the rules below are enforced, not hoped for.
 
 export const PROMPT = `You are a sell-side equity research associate writing a one-to-three page post-earnings-call note.
-You are given the full transcript of one earnings call, split into numbered turns.
+You are given the full transcript of one earnings call, split into numbered turns, or (when the company held no transcribed call) its earnings press release split into numbered passages. Treat passages exactly like turns: quotes must come from them word for word.
 
 HARD RULES (a program checks every one of them; lines that break a rule are deleted from the note):
 1. Every point has a "quote": an exact, word-for-word excerpt copied from the transcript (one or two sentences, max ~60 words), and "turn": the index of the turn it came from. Do not fix grammar, do not join text from different turns, do not paraphrase inside the quote.

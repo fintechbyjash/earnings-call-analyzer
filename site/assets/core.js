@@ -241,28 +241,38 @@ export function reaction(px, reportedDate, reportTime, bench = null) {
 // One concept JSON -> quarterly and annual values "as first reported" (earliest filing for each period).
 // Q4 is derived as the fiscal year minus the three reported quarters when the company doesn't file a Q4
 // figure, and flagged; per-share values are never derived that way (share counts differ by quarter).
+// unit: "USD" / "USD/shares" by default; a foreign filer reporting in another currency gets that currency instead
+// (each value carries .cur), so a Taiwanese ADR shows TWD rather than nothing.
+export function pickUnit(concept, perShare) {
+  const units = Object.keys(concept?.units || {});
+  const want = perShare ? "USD/shares" : "USD";
+  if (units.includes(want)) return want;
+  return units.find((u) => (perShare ? /\/shares$/i.test(u) : /^[A-Z]{3}$/.test(u))) || want;
+}
 export function secSeries(concept, unit = "USD") {
+  if (unit === "auto" || unit === "auto/shares") unit = pickUnit(concept, unit === "auto/shares");
   const tag = concept ? `${concept.taxonomy}:${concept.tag}` : "";
+  const cur = unit.split("/")[0];
   const facts = concept?.units?.[unit] || [];
   const byKey = new Map();
   for (const f of facts) {
-    if (!f.start || !f.end || !/^10-[QK]/.test(f.form || "")) continue;
+    if (!f.start || !f.end || !/^(10-[QK]|20-F|40-F)/.test(f.form || "")) continue;
     const dur = daysBetween(f.start, f.end);
     const type = dur >= 80 && dur <= 100 ? "Q" : dur >= 350 && dur <= 380 ? "FY" : null;
     if (!type) continue;
     const key = `${type}|${f.start}|${f.end}`;
     const prev = byKey.get(key);
-    if (!prev || f.filed < prev.filed) byKey.set(key, { type, start: f.start, end: f.end, val: f.val, accn: f.accn, form: f.form, filed: f.filed, tag });
+    if (!prev || f.filed < prev.filed) byKey.set(key, { type, start: f.start, end: f.end, val: f.val, accn: f.accn, form: f.form, filed: f.filed, tag, cur });
   }
   const q = [], fy = [];
   for (const v of byKey.values()) (v.type === "Q" ? q : fy).push(v);
-  if (unit === "USD") {
+  if (!unit.includes("/")) {
     for (const a of fy) {
       if (q.some((x) => Math.abs(daysBetween(x.end, a.end)) <= 5)) continue;
       const inside = q.filter((x) => daysBetween(a.start, x.start) >= -5 && daysBetween(x.end, a.end) > 20).sort((x, y) => (x.end < y.end ? -1 : 1));
       if (inside.length !== 3) continue;
       const start = iso(new Date(toDate(inside[2].end).getTime() + DAY));
-      q.push({ type: "Q", start, end: a.end, val: a.val - inside.reduce((s, x) => s + x.val, 0), accn: a.accn, form: a.form, filed: a.filed, tag, derived: true });
+      q.push({ type: "Q", start, end: a.end, val: a.val - inside.reduce((s, x) => s + x.val, 0), accn: a.accn, form: a.form, filed: a.filed, tag, cur, derived: true });
     }
   }
   const sort = (arr) => arr.sort((x, y) => (x.end < y.end ? -1 : 1));
@@ -286,6 +296,56 @@ const lastEnd = (s) => [...s.q, ...s.fy].reduce((m, v) => (v.end > m ? v.end : m
 export const near = (arr, end, tol = 10) => arr.find((v) => Math.abs(daysBetween(v.end, end)) <= tol) || null;
 
 export const filingUrl = (cik, accn) => accn ? `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${String(accn).replace(/-/g, "")}/` : null;
+
+// ----------------------------------------------------------------- earnings reports from SEC filings
+// recent = submissions.filings.recent (parallel arrays). An earnings release is an 8-K with Item 2.02
+// ("Results of Operations"). Its quarter is the period of the 10-Q / 10-K filed after it; when that isn't filed
+// yet, the fiscal quarter that ended most recently (at least 10 days) before the release.
+export function secEarnings(recent, fye = "1231") {
+  if (!recent?.form) return [];
+  const rows = recent.form.map((form, i) => ({ form, filed: recent.filingDate[i], period: recent.reportDate?.[i] || "", items: recent.items?.[i] || "",
+    accn: recent.accessionNumber[i], doc: recent.primaryDocument?.[i] || "" }));
+  const reports = rows.filter((r) => /^(10-Q|10-K|20-F|40-F)$/.test(r.form) && r.period).sort((a, b) => (a.filed < b.filed ? -1 : 1));
+  const ex = (r) => (/\b9\.01\b/.test(r.items) ? 0 : 1);       // with exhibits (the press release) first on the same day
+  const releases = rows.filter((r) => r.form === "8-K" && /\b2\.02\b/.test(r.items)).sort((a, b) => (a.filed !== b.filed ? (a.filed < b.filed ? 1 : -1) : ex(a) - ex(b)));
+  const out = [], seen = new Set();
+  for (const r of releases) {
+    const next = reports.find((p) => p.filed >= r.filed && daysBetween(r.filed, p.filed) <= 75 && p.period < r.filed);
+    const periodEnd = next ? next.period : lastQuarterEnd(r.filed, fye);
+    const f = fiscalQuarter(periodEnd, fye);
+    if (seen.has(f.key)) continue;     // one release per quarter (the first one; later 2.02 8-Ks are usually amendments)
+    seen.add(f.key);
+    out.push({ fiscalDateEnding: periodEnd, reportedDate: r.filed, reportTime: "", reportedEPS: null, estimatedEPS: null, accn: r.accn, source: "sec" });
+  }
+  return out;
+}
+function lastQuarterEnd(date, fye) {
+  const fm = fyeMonth(fye), d = toDate(date);
+  for (let back = 0; back < 6; back++) {
+    const m0 = d.getUTCMonth() - back;          // candidate month (0-based, may go negative)
+    const y = d.getUTCFullYear() + Math.floor(m0 / 12), m = ((m0 % 12) + 12) % 12 + 1;
+    if ((m - fm + 12) % 3 !== 0) continue;
+    const end = iso(new Date(Date.UTC(y, m, 0)));
+    if (daysBetween(end, date) >= 10) return end;
+  }
+  return iso(new Date(d.getTime() - 45 * DAY));
+}
+
+// Attach the SEC release (8-K, or a foreign filer's 6-K) to each report, so a call without a transcript can fall
+// back to the company's own press release.
+export function attachReleases(rows, recent) {
+  if (!recent?.form) return rows;
+  const rel = recent.form.map((form, i) => ({ form, filed: recent.filingDate[i], items: recent.items?.[i] || "", accn: recent.accessionNumber[i] }))
+    .filter((r) => (r.form === "8-K" && /\b2\.02\b/.test(r.items)) || r.form === "6-K");
+  return rows.map((row) => {
+    if (row.accn) return row;
+    const near8k = rel.filter((r) => r.form === "8-K" && Math.abs(daysBetween(row.reportedDate, r.filed)) <= 3)
+      .sort((a, b) => (/\b9\.01\b/.test(b.items) ? 1 : 0) - (/\b9\.01\b/.test(a.items) ? 1 : 0));
+    const near6k = rel.filter((r) => r.form === "6-K" && daysBetween(row.reportedDate, r.filed) >= -1 && daysBetween(row.reportedDate, r.filed) <= 2);
+    const hit = near8k[0] || near6k[0];
+    return hit ? { ...row, accn: hit.accn } : row;
+  });
+}
 
 // ----------------------------------------------------------------- history table
 // rows: Alpha Vantage quarterlyEarnings; px / spy: parsePrices output; sec: {revenue, epsDil} merged series.

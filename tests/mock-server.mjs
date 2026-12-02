@@ -93,8 +93,9 @@ http.createServer(async (req, res) => {
   const u = new URL(req.url, "http://x");
   const p = u.pathname;
   if (p === "/api.json") return send(res, 200, { api: `http://localhost:${PORT}` });
-  if (p === "/api/tickers") return send(res, 200, { fields: ["cik", "name", "ticker", "exchange"], data: [[1, "Acme Industrial Corp", "ACME", "NYSE"], [320193, "Apple Inc.", "AAPL", "Nasdaq"]] });
-  if (p === "/api/sec/submissions") return send(res, 200, { name: "Acme Industrial Corp", fiscalYearEnd: "1231", sicDescription: "General Industrial Machinery" });
+  if (p === "/api/tickers") return send(res, 200, { fields: ["cik", "name", "ticker", "exchange"], data: [[1, "Acme Industrial Corp", "ACME", "NYSE"], [320193, "Apple Inc.", "AAPL", "Nasdaq"], [2, "Tiny Otc Co", "TINY", "OTC"], [3, "No Exchange Co", "NOEX", null]] });
+  if (p === "/api/sec/submissions") return send(res, 200, { name: "Acme Industrial Corp", fiscalYearEnd: "1231", sicDescription: "General Industrial Machinery",
+    filings: { recent: { form: ["8-K", "10-Q"], filingDate: ["2025-04-30", "2025-05-05"], reportDate: ["", "2025-03-31"], items: ["2.02,9.01", ""], accessionNumber: ["0000000001-25-000077", "0000000001-25-000080"], primaryDocument: ["a.htm", "b.htm"] } } });
   if (p === "/api/sec/concept") { const tag = u.searchParams.get("tag").split("/")[1]; return ["Revenues", "EarningsPerShareDiluted", "GrossProfit", "OperatingIncomeLoss", "PaymentsToAcquirePropertyPlantAndEquipment"].includes(tag) ? send(res, 200, concept(tag)) : send(res, 404, { error: "not found" }); }
   if (p === "/api/prices") return send(res, 200, prices());
   if (p === "/api/earnings") return send(res, 200, earnings);
@@ -108,6 +109,12 @@ http.createServer(async (req, res) => {
       if (u.searchParams.get("summary") === "0") return send(res, 200, ++st.polls < 3 ? { status: "queued" } : { status: "ok", ticker: "ACME", quarter: q, transcript: { quarter: q, turns }, summary: null });
       await new Promise((r) => setTimeout(r, 6000)); st.done = true;
       return send(res, 200, { status: "ok", ticker: "ACME", quarter: q, transcript: { quarter: q, turns }, summary });
+    }
+    if (u.searchParams.get("src") === "release") {    // no transcript for this quarter: the SEC press release instead
+      const rt = [{ speaker: "Press release", title: "ex99-1.htm", content: "ACME reports second quarter revenue of $5.1 billion, up 10.9% year over year. Adjusted EPS was $1.58." }];
+      const rs = { model: "mock", created: "2025-08-01T00:00:00Z", data: { headline: "Revenue grew on volume", tone: { label: "Balanced", reason: "Press release, no call" },
+        sections: [{ title: "Results", points: [{ text: "Revenue was $5.1 billion, up 10.9% year over year.", quote: "ACME reports second quarter revenue of $5.1 billion, up 10.9% year over year.", turn: 0 }] }], qa: [], guidance: [] } };
+      return send(res, 200, { status: "ok", transcript: { kind: "release", form: "8-K", url: "https://www.sec.gov/", turns: rt }, summary: rs });
     }
     if (u.searchParams.get("cached") === "1") return send(res, 200, { status: "not_cached" });
     return send(res, 200, { status: "unavailable" });

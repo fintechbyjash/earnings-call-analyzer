@@ -2,7 +2,7 @@
 
 **Live site:** https://fintechbyjash.github.io/earnings-call-analyzer/
 
-Pick a NYSE or Nasdaq company and one of its recent earnings calls. There are three tabs:
+Pick any SEC-registered company traded in the US (NYSE, Nasdaq, NYSE American, Cboe or OTC) and one of its recent earnings reports. There are three tabs:
 
 | Tab | What it shows |
 |---|---|
@@ -11,6 +11,12 @@ Pick a NYSE or Nasdaq company and one of its recent earnings calls. There are th
 | **3 · Guidance scorecard** | Every revenue, EPS, margin and capex target management gave on a call, graded against what the company later reported to the SEC: above the range, within it, or below it. Shows whether management sandbags or over-promises. |
 
 Built by **Jash (JJ) Rajgandhi** · [LinkedIn](https://www.linkedin.com/in/jashrg) · companion to [Model Builder](https://fintechbyjash.github.io/equity-coverage/).
+
+## Coverage
+
+- **Companies:** every ticker in SEC's company list, on any US venue (NYSE, Nasdaq, NYSE American/Arca, Cboe, OTC). Foreign companies filing 20-F/40-F get their reported figures from the annual report in their own currency.
+- **List of reports:** Alpha Vantage's earnings history (with consensus EPS) when it has one; otherwise, or when the daily quota is used up, the company's own SEC earnings filings (8-K Item 2.02).
+- **The document:** the call transcript when Alpha Vantage has one; otherwise the earnings press release filed with the SEC (8-K Exhibit 99.1, or a foreign filer's 6-K). The snapshot is written and checked against whichever one is used, and the page says which.
 
 ## Accuracy: how every number is checked
 

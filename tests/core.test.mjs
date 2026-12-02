@@ -155,4 +155,17 @@ t("January fiscal years: both naming conventions", () => {
   assert.equal(C.gradeGuidance(g, call, { revenue: rev }, [], "0130", 0).status, "skip");
 });
 
+t("earnings reports from SEC 8-K Item 2.02 filings", () => {
+  const recent = { form: ["10-Q", "8-K", "8-K", "10-K", "8-K", "8-K", "6-K"], filingDate: ["2025-11-05", "2025-10-30", "2025-10-30", "2025-02-20", "2025-02-13", "2026-02-12", "2025-10-30"],
+    reportDate: ["2025-09-30", "", "", "2024-12-31", "", "", ""], items: ["", "2.02,9.01", "2.02", "", "2.02,9.01", "2.02,9.01", ""],
+    accessionNumber: ["a1", "a2", "a2b", "a3", "a4", "a5", "a6"], primaryDocument: ["", "", "", "", "", "", ""] };
+  const ev = C.secEarnings(recent, "1231");
+  assert.deepEqual(ev.map((e) => [e.fiscalDateEnding, e.reportedDate, e.accn]), [["2025-12-31", "2026-02-12", "a5"], ["2025-09-30", "2025-10-30", "a2"], ["2024-12-31", "2025-02-13", "a4"]]);
+  const rows = C.attachReleases([{ fiscalDateEnding: "2025-09-30", reportedDate: "2025-10-30" }, { fiscalDateEnding: "2025-06-30", reportedDate: "2025-07-30" }], recent);
+  assert.equal(rows[0].accn, "a2"); assert.equal(rows[1].accn, undefined);
+  // foreign filer: 20-F annual figures in TWD
+  const tw = C.secSeries({ taxonomy: "ifrs-full", tag: "Revenue", units: { TWD: [{ start: "2025-01-01", end: "2025-12-31", val: 3.8e12, form: "20-F", filed: "2026-04-15", accn: "x" }] } }, "auto");
+  assert.equal(tw.fy.length, 1); assert.equal(tw.fy[0].cur, "TWD");
+});
+
 console.log(`\n${n} test groups passed`);
