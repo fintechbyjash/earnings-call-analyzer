@@ -276,6 +276,7 @@ async function store(req, env) {
     const d = b.data || {};
     const turns = (d.transcript || []).map((x) => ({ speaker: "Press release", title: String(x.title || "").slice(0, 200), content: String(x.content || "").trim() })).filter((x) => x.content);
     if (!turns.length) { await kput(env, `rnone:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
+    await kdel(env, `rsum:${t}:${q}`);
     await kput(env, `rel:${t}:${q}`, JSON.stringify({ symbol: t, quarter: q, kind: "release", form: d.form || "8-K", url: d.url || "",
       source: "SEC EDGAR earnings press release", fetched: new Date().toISOString(), turns }));
     await kdel(env, `err:rcall:${t}:${q}`);
@@ -335,6 +336,9 @@ async function call(req, url, env, ctx) {
   const P = release ? { tr: "rel", sum: "rsum", none: "rnone", job: "release", err: "rcall" } : { tr: "tr", sum: "sum", none: "none2", job: "transcript", err: "call" };
 
   let tr = await kget(env, `${P.tr}:${t}:${q}`, "json");
+  // a saved press release must be the filing asked for (a fiscal-calendar change can move a quarter's label)
+  let stale = false;
+  if (release && tr && !String(tr.url || "").includes(ref.split("/")[1].replace(/-/g, ""))) { tr = null; stale = true; }
   if (!tr && url.searchParams.get("cached") === "1") return { status: "not_cached", ticker: t, quarter: q };   // never spends quota
   if (!tr) {
     if (await kget(env, `${P.none}:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
@@ -347,7 +351,8 @@ async function call(req, url, env, ctx) {
     return { ...(await dispatch(env, inputs)), ticker: t, quarter: q };
   }
 
-  let summary = await kget(env, `${P.sum}:${t}:${q}`, "json");
+  let summary = stale ? null : await kget(env, `${P.sum}:${t}:${q}`, "json");
+  if (summary && release && !String(tr?.url || "").includes(ref.split("/")[1].replace(/-/g, ""))) summary = null;
   let summaryError = null;
   if (!summary && wantSummary && url.searchParams.get("cached") !== "1") {
     try {
