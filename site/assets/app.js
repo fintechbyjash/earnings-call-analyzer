@@ -27,6 +27,21 @@ async function api(path) {
   return body;
 }
 
+// The Worker answers {status: "queued"} while a GitHub runner fetches from Alpha Vantage; wait for it.
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+async function poll(path, onWait) {
+  const t0 = Date.now();
+  for (;;) {
+    const d = await api(path);
+    if (d?.status !== "queued") return d;
+    if (Date.now() - t0 > 180e3) throw new Error("Alpha Vantage is taking longer than usual. Refresh the page in a minute.");
+    onWait?.(Math.round((Date.now() - t0) / 1000));
+    await wait(4000);
+  }
+}
+let waitNote = null;   // set by a page to show "fetching…" progress
+const note = (sec) => { if (waitNote) waitNote(sec); };
+
 const memo = new Map();
 const once = (key, fn) => { if (!memo.has(key)) memo.set(key, fn().catch((e) => { memo.delete(key); throw e; })); return memo.get(key); };
 
@@ -47,7 +62,7 @@ const company = (t) => once(`co:${t}`, async () => {
   return { ...hit, name: sub.name || hit.name, fye: sub.fiscalYearEnd || "1231", sic: sub.sicDescription || "" };
 });
 
-const earnings = (t) => once(`earn:${t}`, () => api(`/api/earnings?t=${t}`));
+const earnings = (t) => once(`earn:${t}`, () => poll(`/api/earnings?t=${t}`, note));
 
 async function callList(co) {
   const e = await earnings(co.ticker);
@@ -60,7 +75,7 @@ async function callList(co) {
 }
 
 const callData = (t, c, cachedOnly = false) => {
-  const run = () => api(`/api/call?t=${t}&q=${c.key}&cq=${c.cq}${cachedOnly ? "&cached=1" : ""}`);
+  const run = () => (cachedOnly ? api : (p) => poll(p, note))(`/api/call?t=${t}&q=${c.key}&cq=${c.cq}${cachedOnly ? "&cached=1" : ""}`);
   if (cachedOnly) return run();
   return once(`call:${t}:${c.key}`, run);
 };
@@ -150,11 +165,12 @@ function home() {
 
 // ----------------------------------------------------------------- company shell
 async function companyPage(t, tab, q) {
-  app.innerHTML = `<p class="muted loading"><span class="spin"></span>Loading ${esc(t)}…</p>`;
+  app.innerHTML = `<p class="muted loading"><span class="spin"></span><span id="ld">Loading ${esc(t)}…</span></p>`;
   const co = await company(t).catch((e) => { fail(e); return null; });
   if (!co) return;
   let calls;
-  try { calls = await callList(co); } catch (e) { return fail(e); }
+  waitNote = (sec) => { const el = $("#ld"); if (el) el.textContent = `Fetching ${t}'s earnings history from Alpha Vantage (first visit today, about 30 seconds)… ${sec}s`; };
+  try { calls = await callList(co); } catch (e) { return fail(e); } finally { waitNote = null; }
   document.title = `${co.ticker} earnings calls — Earnings Call Analyzer`;
   const tabs = [["call", "1", "The call"], ["reaction", "2", "Market reaction"], ["guidance", "3", "Guidance scorecard"]];
   const qSuffix = q ? `/${q}` : "";
@@ -188,7 +204,7 @@ async function callTab(pane, co, calls, qKey) {
       <button class="btn no-print" id="print">Print / save PDF</button>
     </div>
     <div id="callbody"><div class="card" style="padding:22px"><span class="spin"></span><span id="stage">Fetching the transcript…</span>
-      <p class="note" style="margin:8px 0 0">The first time a call is opened it takes 30–60 seconds: the transcript is fetched and the snapshot is written and checked. After that it opens instantly for everyone.</p></div></div>`;
+      <p class="note" style="margin:8px 0 0">The first time a call is opened it takes about a minute: the transcript is fetched, then the snapshot is written and checked. After that it opens instantly for everyone.</p></div></div>`;
   $("#callsel").addEventListener("change", (e) => { location.hash = `#/c/${co.ticker}/call/${e.target.value}`; });
   $("#print").addEventListener("click", () => { showView("snap"); window.print(); });
   const views = pane.querySelectorAll(".toggle button");
@@ -197,11 +213,14 @@ async function callTab(pane, co, calls, qKey) {
     const s = $("#snapv"), x = $("#txv"); if (s) s.hidden = v !== "snap"; if (x) x.hidden = v !== "tx";
   };
   views.forEach((b) => b.addEventListener("click", () => showView(b.dataset.v)));
-  setTimeout(() => { const st = $("#stage"); if (st) st.textContent = "Writing the snapshot and checking every line against the transcript…"; }, 4000);
+  let lastWait = Date.now();
+  waitNote = (sec) => { lastWait = Date.now(); const st = $("#stage"); if (st) st.textContent = `Fetching the transcript from Alpha Vantage… ${sec}s`; };
+  const stage2 = setInterval(() => { const st = $("#stage"); if (st && Date.now() - lastWait > 5500) st.textContent = "Writing the snapshot and checking every line against the transcript (up to a minute)…"; }, 1000);
 
   let d;
   try { d = await callData(co.ticker, c); }
   catch (e) { return fail(e, $("#callbody")); }
+  finally { waitNote = null; clearInterval(stage2); }
   const body = $("#callbody");
   if (d.status !== "ok") {
     body.innerHTML = `<div class="callout">Alpha Vantage doesn't have a transcript for ${esc(co.ticker)}'s ${esc(c.label)} call (reported ${fmtDate(c.reportedDate)}). Some smaller companies and very recent calls aren't covered; try another quarter.</div>`;

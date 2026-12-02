@@ -27,16 +27,19 @@ Built by **Jash (JJ) Rajgandhi** · [LinkedIn](https://www.linkedin.com/in/jashr
 site/            static site on GitHub Pages (no build step)
   assets/core.js   all calculations and checks (pure functions, tested)
   assets/app.js    routing, data loading, rendering
-worker/          Cloudflare Worker: holds the API keys, adds SEC's required User-Agent, caches
+worker/          Cloudflare Worker: holds the keys, adds SEC's required User-Agent, caches, calls Gemini
   src/prompt.js    the snapshot instructions and JSON schema
+.github/workflows/fetch.yml   Alpha Vantage fetches (started by the Worker; see below)
 tests/           node tests/core.test.mjs   ·   node tests/mock-server.mjs (offline preview with sample data)
 ```
 
 Each transcript and its snapshot is fetched and written **once**, then stored in Workers KV, so every later visit opens instantly and costs nothing.
 
+**Why Alpha Vantage goes through GitHub Actions:** Alpha Vantage throttles Cloudflare's shared IP addresses (even a fresh key gets "25 requests per day" on its first call from a Worker). So on a cache miss the Worker starts `fetch.yml`, a GitHub runner calls Alpha Vantage, and posts the result back to `/api/store`. That endpoint only accepts a request signed with GitHub's OIDC token for this repo's fetch workflow. The browser shows progress while it runs, usually 20–40 seconds.
+
 ## Setup (one time)
 
-1. **Settings → Secrets and variables → Actions → Secrets**: `ALPHAVANTAGE_API_KEY`, `GEMINI_API_KEY`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`. The Cloudflare token needs *Workers Scripts: Edit* and *Workers KV Storage: Edit*.
+1. **Settings → Secrets and variables → Actions → Secrets**: `ALPHAVANTAGE_API_KEY`, `GEMINI_API_KEY`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `GH_DISPATCH_TOKEN`. The Cloudflare token needs *Workers Scripts: Edit* and *Workers KV Storage: Edit*. `GH_DISPATCH_TOKEN` is a fine-grained GitHub token for this repo only, with *Actions: Read and write* and no expiry or a long one; the Worker uses it to start `fetch.yml`.
 2. **Settings → Pages → Source: GitHub Actions.**
 3. **Actions → Deploy API (Cloudflare Worker) → Run workflow.** This creates the storage, deploys the worker, sets the keys, writes `site/api.json` and publishes the site.
 

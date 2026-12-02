@@ -13,14 +13,21 @@
 // GET /api/call?t=&q=YYYYQn[&cq=]       transcript (Alpha Vantage) + structured summary (Gemini), cached for good
 //                                       &cached=1 answers only from storage (never spends quota)
 //
-// Secrets: ALPHAVANTAGE_API_KEY, GEMINI_API_KEY. Vars: SEC_USER_AGENT, ALLOWED_ORIGINS, GEMINI_MODELS.
+// POST /api/store                      GitHub Actions hands back Alpha Vantage data (signed GitHub OIDC token)
+//
+// Alpha Vantage throttles Cloudflare's shared IP addresses, so the Worker never calls it directly: on a cache
+// miss it starts .github/workflows/fetch.yml, which calls Alpha Vantage from a GitHub runner and POSTs the result
+// back here. The browser polls while that runs ({status: "queued"}), usually 20-40 seconds.
+//
+// Secrets: GEMINI_API_KEY, GH_TOKEN (fine-grained PAT, this repo, Actions: read and write).
+// Vars: GH_REPO, SEC_USER_AGENT, ALLOWED_ORIGINS, GEMINI_MODELS.
 // KV binding CACHE (created by the deploy workflow).
 
 import { PROMPT, SCHEMA } from "./prompt.js";
 
 const TICKER = /^[A-Z][A-Z0-9.\-]{0,9}$/;
 const QUARTER = /^(20[1-3]\d)Q([1-4])$/;
-const AV_DAILY = 24;           // free key: 25 requests a day; keep one spare
+const AV_DAILY = 23;           // free key: 25 requests a day; the fallback quarter can use a second one
 const GEMINI_DAILY = 200;      // safety stop; the free tier is smaller per model and falls through to the next
 const PER_IP_HOURLY = 12;      // uncached calls one visitor can start per hour
 
@@ -29,6 +36,9 @@ export default {
     const url = new URL(req.url);
     const cors = corsHeaders(req, env);
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
+    if (url.pathname === "/api/store" && req.method === "POST") {
+      try { return json(await store(req, env), 200); } catch (e) { return json({ error: e.message }, e.status || 500); }
+    }
     if (req.method !== "GET") return json({ error: "GET only" }, 405, cors);
     try {
       const p = url.pathname;
@@ -118,7 +128,7 @@ async function bump(env, key, limit, ttl = 172800) {
 
 async function health(env) {
   const av = env.CACHE ? Number(await env.CACHE.get(`avc:${today()}`)) || 0 : null;
-  return { ok: true, alphavantage: !!env.ALPHAVANTAGE_API_KEY, gemini: !!env.GEMINI_API_KEY, storage: !!env.CACHE,
+  return { ok: true, dispatch: !!env.GH_TOKEN, gemini: !!env.GEMINI_API_KEY, storage: !!env.CACHE,
            alphavantage_used_today: av, alphavantage_daily_limit: AV_DAILY, models: geminiModels(env) };
 }
 
@@ -148,35 +158,86 @@ async function prices(url, ctx, cors) {
   return withCors(res, cors);
 }
 
-// ------------------------------------------------------------------ Alpha Vantage
-async function av(env, params) {
-  if (!env.ALPHAVANTAGE_API_KEY) throw httpErr(503, "The Alpha Vantage key isn't set up yet (repo secret ALPHAVANTAGE_API_KEY).", "no_key");
+// ------------------------------------------------------------------ Alpha Vantage, via GitHub Actions
+// Starts the fetch job once per item (a second visitor asking for the same thing while it runs just waits).
+async function dispatch(env, inputs) {
+  if (!env.GH_TOKEN) throw httpErr(503, "The fetch job isn't connected yet (repo secret GH_DISPATCH_TOKEN).", "no_dispatch");
+  if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
+  const jobKey = `job:${inputs.kind}:${inputs.ticker}:${inputs.q || ""}`;
+  if (await env.CACHE.get(jobKey)) return { status: "queued" };
   if (!(await bump(env, `avc:${today()}`, AV_DAILY)))
-    throw httpErr(429, "Today's free Alpha Vantage quota is used up (25 requests a day). Calls that were already analyzed still open; new ones work again after midnight UTC.", "av_quota");
-  const qs = new URLSearchParams({ ...params, apikey: env.ALPHAVANTAGE_API_KEY });
-  const r = await fetch(`https://www.alphavantage.co/query?${qs}`, { headers: { "User-Agent": "EarningsCallAnalyzer" } });
-  if (!r.ok) throw httpErr(502, `Alpha Vantage answered ${r.status}.`);
-  const d = await r.json();
-  const note = String(d.Note || d.Information || d["Error Message"] || "").split(env.ALPHAVANTAGE_API_KEY).join("[key]")
-    .replace(/We have detected your API key as \S+ and our/i, "Our");
-  if (note) {
-    if (/rate limit|requests per day|premium|frequency/i.test(note)) throw httpErr(429, `Alpha Vantage: ${note}`, "av_quota");
-    throw httpErr(404, `Alpha Vantage: ${note}`, "av_error");
-  }
-  return d;
+    throw httpErr(429, "Today's free Alpha Vantage quota is used up (25 requests a day). Anything already analyzed still opens; new requests work again tomorrow.", "av_quota");
+  const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/actions/workflows/fetch.yml/dispatches`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "earnings-call-api", "Content-Type": "application/json" },
+    body: JSON.stringify({ ref: "main", inputs }),
+  });
+  if (r.status !== 204) throw httpErr(502, `Couldn't start the fetch job (GitHub answered ${r.status}).`, "dispatch_failed");
+  await env.CACHE.put(jobKey, new Date().toISOString(), { expirationTtl: 180 });
+  return { status: "queued" };
+}
+
+async function failure(env, key) {
+  const e = await env.CACHE?.get(`err:${key}`, "json");
+  if (e) throw httpErr(e.code === "av_quota" ? 429 : 502, e.message, e.code);
 }
 
 async function earnings(url, env) {
   const t = tickerParam(url);
-  const k = `earn:${t}`;
-  const hit = env.CACHE && (await env.CACHE.get(k, "json"));
+  const hit = env.CACHE && (await env.CACHE.get(`earn:${t}`, "json"));
   if (hit && Date.now() - hit.at < 12 * 3600e3) return hit.data;
-  let d;
-  try { d = await av(env, { function: "EARNINGS", symbol: t }); }
+  await failure(env, `earnings:${t}`);
+  try { return await dispatch(env, { kind: "earnings", ticker: t, q: "", cq: "" }); }
   catch (e) { if (hit) return { ...hit.data, stale: true }; throw e; }
-  const data = { symbol: d.symbol || t, quarterlyEarnings: d.quarterlyEarnings || [], annualEarnings: d.annualEarnings || [], fetched: new Date().toISOString() };
-  if (env.CACHE) await env.CACHE.put(k, JSON.stringify({ at: Date.now(), data }));
-  return data;
+}
+
+// ---- results coming back from .github/workflows/fetch.yml
+async function store(req, env) {
+  await verifyGitHubOidc(req, env);
+  const b = await req.json();
+  const t = String(b.ticker || "").toUpperCase();
+  if (!TICKER.test(t)) throw httpErr(400, "Bad ticker.");
+  if (b.kind === "earnings") {
+    await env.CACHE.delete(`job:earnings:${t}:`);
+    if (b.error) { await env.CACHE.put(`err:earnings:${t}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
+    const d = b.data || {};
+    const data = { symbol: d.symbol || t, quarterlyEarnings: d.quarterlyEarnings || [], annualEarnings: d.annualEarnings || [], fetched: new Date().toISOString() };
+    await env.CACHE.put(`earn:${t}`, JSON.stringify({ at: Date.now(), data }));
+    await env.CACHE.delete(`err:earnings:${t}`);
+    return { ok: true, quarters: data.quarterlyEarnings.length };
+  }
+  if (b.kind === "transcript") {
+    const q = String(b.q || "").toUpperCase();
+    if (!QUARTER.test(q)) throw httpErr(400, "Bad quarter.");
+    await env.CACHE.delete(`job:transcript:${t}:${q}`);
+    if (b.error) { await env.CACHE.put(`err:call:${t}:${q}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
+    const d = b.data || {};
+    const turns = (d.transcript || []).map((x) => ({ speaker: String(x.speaker || "").trim(), title: String(x.title || "").trim(), content: String(x.content || "").trim(),
+                                                    sentiment: x.sentiment != null ? Number(x.sentiment) : null })).filter((x) => x.content);
+    if (!turns.length) { await env.CACHE.put(`none:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
+    await env.CACHE.put(`tr:${t}:${q}`, JSON.stringify({ symbol: d.symbol || t, quarter: d.quarter || q, requested: q,
+      source: "Alpha Vantage EARNINGS_CALL_TRANSCRIPT", fetched: new Date().toISOString(), turns }));
+    await env.CACHE.delete(`err:call:${t}:${q}`);
+    return { ok: true, turns: turns.length };
+  }
+  throw httpErr(400, "Unknown kind.");
+}
+
+// Only this repo's fetch workflow may write: GitHub signs a short-lived token for the run, checked here.
+const b64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+async function verifyGitHubOidc(req, env) {
+  const m = (req.headers.get("Authorization") || "").match(/^Bearer ([\w-]+)\.([\w-]+)\.([\w-]+)$/);
+  if (!m) throw httpErr(401, "Missing token.");
+  const [, h, p, sig] = m;
+  const header = JSON.parse(new TextDecoder().decode(b64u(h))), claims = JSON.parse(new TextDecoder().decode(b64u(p)));
+  const jwks = await fetch("https://token.actions.githubusercontent.com/.well-known/jwks", { cf: { cacheTtl: 3600 } }).then((r) => r.json());
+  const jwk = (jwks.keys || []).find((k) => k.kid === header.kid);
+  if (!jwk || header.alg !== "RS256") throw httpErr(401, "Unknown signing key.");
+  const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: "RS256", ext: true }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64u(sig), new TextEncoder().encode(`${h}.${p}`));
+  const now = Date.now() / 1000;
+  if (!ok || claims.iss !== "https://token.actions.githubusercontent.com" || claims.aud !== "earnings-call-api" || claims.repository !== env.GH_REPO
+      || !(claims.exp > now) || !String(claims.workflow_ref || "").includes("/.github/workflows/fetch.yml@")) throw httpErr(403, "Token rejected.");
 }
 
 // ------------------------------------------------------------------ one call: transcript + summary
@@ -192,16 +253,12 @@ async function call(req, url, env, ctx) {
   if (!tr && url.searchParams.get("cached") === "1") return { status: "not_cached", ticker: t, quarter: q };   // never spends quota
   if (!tr) {
     if (await env.CACHE.get(`none:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
+    await failure(env, `call:${t}:${q}`);
+    if (await env.CACHE.get(`job:transcript:${t}:${q}`)) return { status: "queued", ticker: t, quarter: q };
     const ip = req.headers.get("CF-Connecting-IP") || "x";
     if (!(await bump(env, `ip:${ip}:${new Date().toISOString().slice(0, 13)}`, PER_IP_HOURLY, 7200)))
       throw httpErr(429, "You've opened a lot of new calls this hour. Try again in a bit; analyzed calls still open.", "ip_limit");
-    tr = await fetchTranscript(env, t, q);
-    if (!tr && alt && alt !== q) tr = await fetchTranscript(env, t, alt);
-    if (!tr) {
-      await env.CACHE.put(`none:${t}:${q}`, "1", { expirationTtl: 3 * 86400 });   // try again in a few days (late transcripts)
-      return { status: "unavailable", ticker: t, quarter: q };
-    }
-    await env.CACHE.put(`tr:${t}:${q}`, JSON.stringify(tr));
+    return { ...(await dispatch(env, { kind: "transcript", ticker: t, q, cq: alt && alt !== q ? alt : "" })), ticker: t, quarter: q };
   }
 
   let summary = await env.CACHE.get(`sum:${t}:${q}`, "json");
@@ -213,14 +270,6 @@ async function call(req, url, env, ctx) {
     } catch (e) { summaryError = { message: e.message, code: e.code || null }; }
   }
   return { status: "ok", ticker: t, quarter: q, transcript: tr, summary, summaryError };
-}
-
-async function fetchTranscript(env, t, q) {
-  const d = await av(env, { function: "EARNINGS_CALL_TRANSCRIPT", symbol: t, quarter: q });
-  const turns = (d.transcript || []).map((x) => ({ speaker: String(x.speaker || "").trim(), title: String(x.title || "").trim(), content: String(x.content || "").trim(),
-                                                  sentiment: x.sentiment != null ? Number(x.sentiment) : null })).filter((x) => x.content);
-  if (!turns.length) return null;
-  return { symbol: d.symbol || t, quarter: d.quarter || q, requested: q, source: "Alpha Vantage EARNINGS_CALL_TRANSCRIPT", fetched: new Date().toISOString(), turns };
 }
 
 // ------------------------------------------------------------------ Gemini

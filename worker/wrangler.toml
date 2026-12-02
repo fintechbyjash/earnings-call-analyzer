@@ -4,9 +4,11 @@ compatibility_date = "2026-01-01"
 workers_dev = true
 
 [vars]
+GH_REPO = "fintechbyjash/earnings-call-analyzer"
 ALLOWED_ORIGINS = "https://fintechbyjash.github.io"
 SEC_USER_AGENT = "Earnings Call Analyzer jrajgandhi1@pride.hofstra.edu"
 # Tried in order; when one is out of free quota (429) or retired (404) the next one writes the snapshot.
 GEMINI_MODELS = "gemini-flash-latest,gemini-flash-lite-latest"
-# Secrets (set by .github/workflows/deploy-worker.yml from repo secrets): ALPHAVANTAGE_API_KEY, GEMINI_API_KEY
+# Secrets (set by .github/workflows/deploy-worker.yml from repo secrets): GEMINI_API_KEY, GH_TOKEN (from GH_DISPATCH_TOKEN)
+# ALPHAVANTAGE_API_KEY stays a repo secret only: Alpha Vantage is called from .github/workflows/fetch.yml.
 # KV namespace binding CACHE is appended by the deploy workflow.

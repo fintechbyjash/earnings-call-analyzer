@@ -1,0 +1,31 @@
+name: Fetch from Alpha Vantage
+run-name: "Fetch ${{ inputs.kind }} ${{ inputs.ticker }} ${{ inputs.q }}"
+
+# Started by the Worker when a visitor opens a company or call that isn't cached yet.
+on:
+  workflow_dispatch:
+    inputs:
+      kind: { description: "earnings or transcript", required: true }
+      ticker: { required: true }
+      q: { description: "fiscal quarter, e.g. 2025Q3", required: false, default: "" }
+      cq: { description: "calendar-quarter fallback", required: false, default: "" }
+
+permissions:
+  contents: read
+  id-token: write      # the signed token the Worker checks before storing anything
+
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with: { sparse-checkout: "site/api.json\n.github/scripts", sparse-checkout-cone-mode: false }
+      - name: Fetch and store
+        env:
+          ALPHAVANTAGE_API_KEY: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          KIND: ${{ inputs.kind }}
+          TICKER: ${{ inputs.ticker }}
+          Q: ${{ inputs.q }}
+          CQ: ${{ inputs.cq }}
+        run: python3 .github/scripts/fetch.py
