@@ -33,9 +33,13 @@ export function quarterLabel(f, fye) { return splitYear(fye) ? `Q${f.fq} FY${f.f
 // December in 2026); each quarter belongs to the year of the next annual report (10-K / 20-F) that covers it.
 export function fyeResolver(recent, current = "1231") {
   const ends = (recent?.form || []).map((f, i) => (/^(10-K|20-F|40-F|10-KT)$/.test(f) ? recent.reportDate?.[i] : null)).filter(Boolean).sort();
+  const mmdd = (e) => e.slice(5, 7) + e.slice(8, 10);
   return (periodEnd) => {
     const next = ends.find((e) => e >= periodEnd && daysBetween(periodEnd, e) <= 380);
-    return next ? next.slice(5, 7) + next.slice(8, 10) : current;
+    if (next) return mmdd(next);
+    // after the last annual report: keep its calendar until a report under a new one exists, so a quarter in a
+    // transition period never takes the name (and storage slot) of an earlier quarter
+    return ends.length ? mmdd(ends[ends.length - 1]) : current;
   };
 }
 
