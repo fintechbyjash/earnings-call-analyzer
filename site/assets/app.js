@@ -342,6 +342,7 @@ async function callTab(pane, co, calls, qKey) {
   q$("#snapv").innerHTML = v ? snapshotHtml(co, c, v, d.summary, turns) : `<div class="callout warn-c">The snapshot couldn't be written just now${d.summaryError?.code === "gem_quota" ? " (today's free AI quota is used up)" : " (the free AI service was busy)"}. The full transcript is ready.
       <button class="btn sm primary" id="retry" style="margin-left:8px">Try again</button> <button class="btn sm" id="seetx">Read the transcript</button></div>`;
   if (!v) { q$("#retry")?.addEventListener("click", () => companyPage(co.ticker, "call", c.key)); q$("#seetx")?.addEventListener("click", () => showView("tx")); }
+  else keyNumbers(co, c).then((html) => { const box = q$("#keynums"); if (box) box.innerHTML = html; }).catch(() => { const box = q$("#keynums"); if (box) box.remove(); });
 
   function txReady(tr) {
     q$("#txv").innerHTML = transcriptHtml(tr, c);
@@ -425,10 +426,28 @@ function snapshotHtml(co, c, v, summary, turns) {
     ${v.headline ? `<h2 class="hl">${esc(v.headline)}</h2>` : ""}
     <div class="meta">${v.tone ? `<span class="tone ${esc(v.tone.label)}">Tone: ${esc(v.tone.label)}</span>${v.tone.reason ? `<span>${esc(v.tone.reason)}</span>` : ""}` : ""}
       <span class="verified" title="Each line's quote was found in the transcript and every number in the line appears in its quote">${v.stats.kept} of ${v.stats.total} lines verified against the transcript</span></div>
+    ${/post-earnings|prepared remarks (?:are|were|have been) (?:posted|published|available)|q&a[- ]only/i.test(turns.slice(0, 3).map((t) => t.content).join(" "))
+      ? `<p class="note" style="margin:-8px 0 14px">This call was a Q&amp;A session; the company published its prepared remarks separately, so headline figures come from the filings below rather than the call.</p>` : ""}
+    <div id="keynums" class="kn"><div class="note">Loading the quarter's reported numbers…</div></div>
     ${v.sections.map((s) => `<h3>${esc(s.title)}</h3>${pts(s.points)}`).join("")}
     ${g}${qa}${removed}
     <p class="srcs">Transcript: Alpha Vantage (${turns.length} speaker turns). Snapshot written by ${esc(summary.model)} on ${fmtDate(summary.created.slice(0, 10))}, then checked in your browser: a line is shown only if its quote is in the transcript and every number in it appears in that quote. Click “source” on any line to see the passage.</p>
   </article>`;
+}
+
+// The quarter's headline numbers from the filings and market data (the call itself may not state them).
+async function keyNumbers(co, c) {
+  const [e, px, spy, sec] = await Promise.all([earnings(co.ticker), prices(co.ticker).catch(() => []), prices("SPY").catch(() => []), secData(co).catch(() => null)]);
+  const row = C.history(e.quarterlyEarnings || [], px, spy, sec, co.fye).find((r) => r.key === c.key);
+  if (!row) return "";
+  const cell = (k, v, sub) => `<div class="kn-c"><div class="k">${k}</div><div class="v num">${v}</div>${sub ? `<div class="note">${sub}</div>` : ""}</div>`;
+  const fl = row.revenue ? C.filingUrl(co.cik, row.revenue.accn) : null;
+  return `<div class="kn-g">
+      ${cell("Revenue", row.revenue ? (fl ? `<a href="${fl}" target="_blank" rel="noopener">${big(row.revenue.val)}</a>` : big(row.revenue.val)) + (row.revenue.derived ? "*" : "") : "—", row.revenueYoY != null ? `${pct(row.revenueYoY)} year over year` : "")}
+      ${cell("Adjusted EPS", usd(row.epsActual), row.epsEst != null ? `vs ${usd(row.epsEst)} consensus${row.result ? ` · <span class="res ${row.result.split(" ")[0]}">${row.result}</span>` : ""}` : "")}
+      ${cell("GAAP diluted EPS", row.epsGaap ? usd(row.epsGaap.val) : "—", row.epsGaap ? "10-Q / 10-K" : "")}
+      ${cell("Stock, 1 day", row.move ? `<span class="${cls(row.move.r1)}">${pct(row.move.r1)}</span>` : "—", row.move?.x1 != null ? `${pct(row.move.x1)} vs S&amp;P 500 · ${esc(row.move.timing)}` : "")}
+    </div><div class="note" style="margin-top:6px">From SEC filings, Alpha Vantage and Yahoo Finance, not the call. <a href="#/c/${co.ticker}/reaction">Every quarter →</a></div>`;
 }
 
 function guideText(x) {

@@ -1,4 +1,12 @@
 /* Earnings Call Analyzer additions on top of Model Builder's style.css */
+.kn { margin: 0 0 8px; }
+.kn-g { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.kn-c { background: var(--panel); padding: 10px 12px; }
+.kn-c .k { font-size: 11px; color: var(--ink-2); text-transform: uppercase; letter-spacing: .06em; }
+.kn-c .v { font-size: 18px; margin-top: 2px; }
+.kn-c .v a { text-decoration: none; }
+.kn-c .v .pos { color: var(--up); } .kn-c .v .neg { color: var(--down); }
+@media (max-width: 720px) { .kn-g { grid-template-columns: repeat(2, 1fr); } }
 .tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin: 18px 0 22px; overflow-x: auto; }
 .tabs a { text-decoration: none; padding: 10px 14px; font-size: 14px; color: var(--ink-2); border-bottom: 2px solid transparent; margin-bottom: -1px; white-space: nowrap; }
 .tabs a:hover { color: var(--ink); }
