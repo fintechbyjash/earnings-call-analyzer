@@ -201,7 +201,7 @@ async function store(req, env) {
     await env.CACHE.delete(`job:earnings:${t}:`);
     if (b.error) { await env.CACHE.put(`err:earnings:${t}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
     const d = b.data || {};
-    const data = { symbol: d.symbol || t, quarterlyEarnings: d.quarterlyEarnings || [], annualEarnings: d.annualEarnings || [], fetched: new Date().toISOString() };
+    const data = { symbol: d.symbol || t, quarterlyEarnings: (d.quarterlyEarnings || []).slice(0, 48), annualEarnings: (d.annualEarnings || []).slice(0, 12), fetched: new Date().toISOString() };
     await env.CACHE.put(`earn:${t}`, JSON.stringify({ at: Date.now(), data }));
     await env.CACHE.delete(`err:earnings:${t}`);
     return { ok: true, quarters: data.quarterlyEarnings.length };

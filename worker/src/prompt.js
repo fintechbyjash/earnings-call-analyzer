@@ -13,7 +13,7 @@ HARD RULES (a program checks every one of them; lines that break a rule are dele
    - fiscal_year is the company's fiscal year the guidance is for (e.g. 2026); fiscal_quarter is 1-4 for quarterly guidance and 0 for full-year guidance.
    - unit "usd_millions": convert the amount to millions of US dollars (e.g. $1.25 billion -> 1250). "usd_per_share" for EPS. "percent" for margins, growth rates and tax rates (12.5% -> 12.5).
    - low and high: the range ends; for a point estimate low = high; for "at least X" low = X and high = null; for "up to X" low = null and high = X.
-   - metric_key: revenue (total company revenue / net sales only, not a segment), eps_adjusted (non-GAAP / adjusted EPS), eps_gaap, gross_margin, operating_margin, capex, free_cash_flow, revenue_growth (total company), other.
+   - metric_key: revenue (total company revenue / net sales only, not a segment), eps_adjusted (non-GAAP / adjusted EPS), eps_gaap, gross_margin, operating_margin, capex, free_cash_flow, revenue_growth (total company), other. EBITDA, adjusted EBITDA, distributable cash flow, net income, production volumes, segment figures and anything else are "other". metric_label is the name management used (e.g. "Consolidated Adjusted EBITDA").
    - basis: gaap, non_gaap or unspecified, as stated.
    - change: whether management said it raised, lowered, maintained/reaffirmed or newly introduced it; "unclear" if not said.
    - The quote must contain the number(s).

@@ -102,10 +102,31 @@ export function unsupported(text, source) {
   return numbers(text).filter((n) => !numberIn(n, pool));
 }
 
+// Years ("through 2054") are claims too, but a line may name the call's own year without quoting it,
+// so a year only has to appear somewhere in the transcript.
+export const years = (text) => [...String(text || "").matchAll(/(?<![\d$.,])(19[89]\d|20\d\d)(?![\d%])/g)].map((m) => m[1]);
+
+// The model's metric_key must agree with the metric's own name, or the item isn't graded against that line.
+const KEY_RULES = {
+  revenue: (l) => /revenue|sales|top[- ]line/.test(l) && !/ebitda|income|profit|cash|margin|earnings|ebit\b|growth/.test(l),
+  revenue_growth: (l) => /revenue|sales|top[- ]line/.test(l) && /growth|grow|increase|%/.test(l),
+  eps_adjusted: (l) => /eps|earnings per share/.test(l),
+  eps_gaap: (l) => /eps|earnings per share/.test(l),
+  gross_margin: (l) => /gross/.test(l),
+  operating_margin: (l) => /operating|ebit\b/.test(l) && /margin/.test(l) && !/ebitda/.test(l),
+  capex: (l) => /capex|capital expenditure|capital spend|capital investment/.test(l),
+  free_cash_flow: (l) => /free cash flow|fcf/.test(l),
+};
+export function checkMetricKey(g) {
+  const rule = KEY_RULES[g.metric_key];
+  return rule && !rule(String(g.metric_label || "").toLowerCase()) ? { ...g, metric_key: "other" } : g;
+}
+
 // ----------------------------------------------------------------- checking the AI summary
 // Returns the summary with only the lines that pass, plus a log of what was removed and why.
 export function verifySummary(data, turns) {
   const removed = [];
+  const allText = turns.map((t) => t.content).join(" ");
   let total = 0, kept = 0;
   const check = (p, where) => {
     total++;
@@ -113,6 +134,8 @@ export function verifySummary(data, turns) {
     if (!f.ok) { removed.push({ where, text: p.text, why: f.why }); return null; }
     const bad = unsupported(p.text, p.quote);
     if (bad.length) { removed.push({ where, text: p.text, why: `${bad.map((b) => b.raw).join(", ")} isn't in the quoted passage` }); return null; }
+    const badY = years(p.text).filter((y) => !allText.includes(y));
+    if (badY.length) { removed.push({ where, text: p.text, why: `${badY.join(", ")} isn't in the transcript` }); return null; }
     kept++;
     return { ...p, turn: f.turn, exact: f.exact };
   };
@@ -140,7 +163,7 @@ export function verifySummary(data, turns) {
     }
     if (g.low == null && g.high == null) { removed.push({ where: "Guidance", text: g.metric_label, why: "no number given" }); return null; }
     kept++;
-    return { ...g, turn: f.turn };
+    return { ...checkMetricKey(g), turn: f.turn };
   }).filter(Boolean);
   const noNums = (s) => (s && !numbers(s).length ? s : "");
   return { headline: noNums(data.headline), tone: data.tone ? { label: data.tone.label, reason: noNums(data.tone.reason) } : null,

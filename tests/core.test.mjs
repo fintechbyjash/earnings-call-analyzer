@@ -122,4 +122,16 @@ t("history + guidance grading", () => {
   assert.equal(h[0].result, "Beat"); assert.ok(Math.abs(h[0].surprise - 0.05) < 1e-9); assert.equal(h[0].revenue.val, 4500e6);
 });
 
+t("metric keys must match the label; years must be in the transcript", () => {
+  assert.equal(C.checkMetricKey({ metric_key: "revenue", metric_label: "Consolidated Adjusted EBITDA" }).metric_key, "other");
+  assert.equal(C.checkMetricKey({ metric_key: "revenue", metric_label: "Total revenue" }).metric_key, "revenue");
+  assert.equal(C.checkMetricKey({ metric_key: "eps_adjusted", metric_label: "Adjusted EPS" }).metric_key, "eps_adjusted");
+  assert.equal(C.checkMetricKey({ metric_key: "operating_margin", metric_label: "Adjusted EBITDA margin" }).metric_key, "other");
+  const v = C.verifySummary({ sections: [{ title: "Results", points: [
+    { text: "Revenue was $4.5 billion, guided through 2031.", quote: "Total revenue was $4.5 billion, up 8% year-over-year.", turn: 1 },
+    { text: "Revenue was $4.5 billion in fiscal 2026.", quote: "Total revenue was $4.5 billion, up 8% year-over-year.", turn: 1 } ] }] }, turns);
+  assert.equal(v.sections[0].points.length, 1);
+  assert.deepEqual(C.years("through 2054, $2025 and 2025%"), ["2054"]);
+});
+
 console.log(`\n${n} test groups passed`);
