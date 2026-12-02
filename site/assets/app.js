@@ -42,7 +42,39 @@ async function poll(path, onWait) {
 let waitNote = null;   // set by a page to show "fetching…" progress
 const note = (sec) => { if (waitNote) waitNote(sec); };
 
+// ----------------------------------------------------------------- step-by-step progress (same look as Model Builder)
+// steps: [[label, typical seconds], ...]. at(i) marks everything before i done and i as the current step;
+// mark(i) ticks one step off on its own (for steps that run side by side).
+function progress(el, steps, label) {
+  const t0 = Date.now(), state = steps.map(() => "todo");
+  let since = Date.now(), msg = "", timer = null;
+  const total = steps.reduce((a, [, w]) => a + w, 0);
+  const draw = () => {
+    if (!el.isConnected) return stop();
+    const now = state.indexOf("now");
+    let done = steps.reduce((a, [, w], i) => a + (state[i] === "done" ? w : 0), 0);
+    if (now >= 0) done += Math.min(0.9, (Date.now() - since) / 1000 / steps[now][1]) * steps[now][1];
+    const frac = Math.max(0.03, Math.min(1, done / total)), el2 = (Date.now() - t0) / 1000;
+    const left = Math.round(total - done);
+    const eta = state.every((x) => x === "done") ? "" : left > 4 ? `about ${left}s left` : el2 < total * 2.5 ? "almost done" : "taking longer than usual";
+    el.innerHTML = `<ol class="progress">${steps.map(([s], i) => `<li class="${state[i] === "done" ? "done" : state[i] === "now" ? "now" : ""}"${state[i] === "now" ? ' aria-current="step"' : ""}>${esc(s)}</li>`).join("")}</ol>
+      <div class="pbar" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(frac * 100)}"><span style="width:${(frac * 100).toFixed(1)}%"></span></div>
+      <p class="note" style="margin:6px 0 0">${esc(label)} · ${Math.round(el2)}s elapsed${eta ? ` · ${eta}` : ""}${msg ? ` · ${msg}` : ""}</p>`;
+  };
+  const stop = () => { clearInterval(timer); timer = null; };
+  const api = {
+    at(i, m) { for (let j = 0; j < steps.length; j++) state[j] = j < i ? "done" : j === i ? "now" : state[j] === "done" ? "done" : "todo"; since = Date.now(); if (m !== undefined) msg = m; draw(); },
+    mark(i) { state[i] = "done"; if (!state.includes("now")) { const n = state.indexOf("todo"); if (n >= 0) { state[n] = "now"; since = Date.now(); } } draw(); },
+    note(m) { msg = m; draw(); },
+    finish() { state.fill("done"); draw(); stop(); },
+    stop,
+  };
+  timer = setInterval(draw, 1000);
+  return api;
+}
+
 const memo = new Map();
+const doneCalls = new Map();      // calls with a finished snapshot, so switching back is instant
 const once = (key, fn) => { if (!memo.has(key)) memo.set(key, fn().catch((e) => { memo.delete(key); throw e; })); return memo.get(key); };
 
 // ----------------------------------------------------------------- data
@@ -129,6 +161,7 @@ function home() {
         <input id="q" autocomplete="off" spellcheck="false" placeholder="Company name or ticker, e.g. Cheniere or LNG" aria-autocomplete="list" aria-controls="sugg">
         <div id="sugg" class="sugg" role="listbox" hidden></div></div>
       <button class="btn primary big" id="go">Open</button></div>
+      <div id="home-prog" class="card" style="padding:14px 18px;margin-top:14px" hidden></div>
       <div class="examples" id="ready"></div>
       <p class="note" id="ready-note" style="margin:10px 0 0">Any NYSE or Nasdaq company works. One nobody has opened yet takes about a minute the first time, then opens instantly for everyone.</p>
     </div>
@@ -140,7 +173,18 @@ function home() {
     </div>`;
   const q = $("#q"), sugg = $("#sugg");
   let pick = [];
-  const open = (t) => { if (t) location.hash = `#/c/${t.toUpperCase()}`; };
+  let opening = false;
+  const open = async (t) => {
+    if (!t || opening) return;
+    t = t.toUpperCase();
+    opening = true; $("#go").disabled = true; sugg.hidden = true;
+    const box = $("#home-prog");
+    box.hidden = false;
+    const prog = progress(box, CO_STEPS, t);
+    try { await loadCompany(t, prog); if (box.isConnected) location.hash = `#/c/${t}`; }
+    catch (e) { prog.stop(); if (box.isConnected) box.innerHTML = `<div class="callout warn-c" style="margin:0">${esc(e.message || e)}</div>`; }
+    finally { opening = false; const g = $("#go"); if (g) g.disabled = false; }
+  };
   const go = async () => {
     const v = q.value.trim(); if (!v) return;
     if (pick[0]) return open(pick[0].ticker);
@@ -177,6 +221,21 @@ function home() {
 }
 
 // ----------------------------------------------------------------- company shell
+// Company lookup with visible steps; everything is memoized, so the company page opens instantly afterwards.
+const CO_STEPS = [["Finding the company in SEC's list", 2], ["Reading its SEC filings for the fiscal calendar", 2],
+  ["Loading earnings history (a company's first visit fetches it from Alpha Vantage, about 30 seconds)", 4]];
+async function loadCompany(t, prog) {
+  prog.at(0);
+  await tickers();
+  prog.at(1);
+  const co = await company(t);
+  prog.at(2);
+  const mine = (sec) => { prog.note(`fetching from Alpha Vantage… ${sec}s`); };
+  waitNote = mine;
+  try { const calls = await callList(co); prog.finish(); return { co, calls }; }
+  finally { if (waitNote === mine) waitNote = null; }
+}
+
 let shell = null;   // the company header stays on screen while tabs and calls change underneath it
 const TABS = [["call", "1", "The call"], ["reaction", "2", "Market reaction"], ["guidance", "3", "Guidance scorecard"]];
 const idle = (fn) => (window.requestIdleCallback || ((f) => setTimeout(f, 300)))(fn);
@@ -184,12 +243,10 @@ const idle = (fn) => (window.requestIdleCallback || ((f) => setTimeout(f, 300)))
 async function companyPage(t, tab, q) {
   if (!(shell && shell.t === t && document.body.contains(shell.el))) {
     shell = null;
-    app.innerHTML = `<p class="muted loading"><span class="spin"></span><span id="ld">Loading ${esc(t)}…</span></p>`;
+    app.innerHTML = `<div class="card" style="padding:18px 22px;margin-top:28px;max-width:720px" id="coprog"></div>`;
+    const prog = progress($("#coprog"), CO_STEPS, t);
     let co, calls;
-    try { co = await company(t); } catch (e) { return fail(e); }
-    const mine = (sec) => { const el = $("#ld"); if (el) el.textContent = `Fetching ${t}'s earnings history from Alpha Vantage (first visit today, about 30 seconds)… ${sec}s`; };
-    waitNote = mine;
-    try { calls = await callList(co); } catch (e) { return fail(e); } finally { if (waitNote === mine) waitNote = null; }
+    try { ({ co, calls } = await loadCompany(t, prog)); } catch (e) { prog.stop(); return fail(e); }
     if ((route()[1] || "").toUpperCase() !== t) return;          // the visitor already went somewhere else
     document.title = `${co.ticker} earnings calls — Earnings Call Analyzer`;
     app.innerHTML = `
@@ -238,8 +295,7 @@ async function callTab(pane, co, calls, qKey) {
       <div class="toggle" role="tablist"><button class="on" data-v="snap" role="tab" aria-selected="true">Snapshot</button><button data-v="tx" role="tab" aria-selected="false">Full transcript</button></div>
       <button class="btn no-print" id="print">Print / save PDF</button>
     </div>
-    <div id="callbody"><div class="card" style="padding:22px"><span class="spin"></span><span id="stage">Fetching the transcript…</span>
-      <p class="note" style="margin:8px 0 0">The first time a call is opened it takes about a minute: the transcript is fetched, then the snapshot is written and checked. After that it opens instantly for everyone.</p></div></div>`;
+    <div id="callbody"><div id="snapv"><div class="card" style="padding:18px 22px" id="callprog"></div></div><div id="txv" hidden></div></div>`;
   q$("#callsel").addEventListener("change", (e) => { history.replaceState(null, "", `#/c/${co.ticker}/call/${e.target.value}`); companyPage(co.ticker, "call", e.target.value); });
   q$("#print").addEventListener("click", () => { showView("snap"); window.print(); });
   const views = pane.querySelectorAll(".toggle button");
@@ -248,28 +304,64 @@ async function callTab(pane, co, calls, qKey) {
     const s = q$("#snapv"), x = q$("#txv"); if (s) s.hidden = v !== "snap"; if (x) x.hidden = v !== "tx";
   };
   views.forEach((b) => b.addEventListener("click", () => showView(b.dataset.v)));
-  let lastWait = Date.now();
-  const mine = (sec) => { lastWait = Date.now(); const st = q$("#stage"); if (st) st.textContent = `Fetching the transcript from Alpha Vantage… ${sec}s`; };
-  waitNote = mine;
-  const stage2 = setInterval(() => { const st = q$("#stage"); if (st && Date.now() - lastWait > 5500) st.textContent = "Writing the snapshot and checking every line against the transcript (up to a minute)…"; }, 1000);
-
-  let d;
-  try { d = await callData(co.ticker, c); }
-  catch (e) { return fail(e, q$("#callbody")); }
-  finally { if (waitNote === mine) waitNote = null; clearInterval(stage2); }
-  if (!pane.isConnected) return;
   const body = q$("#callbody");
+
+  const key = `${co.ticker}:${c.key}`;
+  const path = `/api/call?t=${co.ticker}&q=${c.key}&cq=${c.cq}`;
+  let d = doneCalls.get(key), prog = null;
+  if (!d) {
+    prog = progress(q$("#callprog"), [["Checking for a saved analysis", 1], ["Starting a fetch job on GitHub", 15], ["Fetching the transcript from Alpha Vantage", 12],
+      ["Writing the snapshot with Gemini (free tier, can take a minute or two)", 70], ["Checking every line against the transcript", 1]], `${co.ticker} · ${c.label}`);
+    prog.at(0);
+    try {
+      d = await api(`${path}&cached=1`);
+      if (d.status === "not_cached") {
+        prog.at(1);
+        d = await poll(`${path}&summary=0`, (sec) => { if (sec >= 14) prog.at(2); });
+      }
+      if (!pane.isConnected) return prog.stop();
+      if (d.status === "ok" && !d.summary) {
+        txReady(d.transcript);
+        prog.at(3, "the transcript is ready: open Full transcript to read it now");
+        d = await poll(path);
+      }
+    } catch (e) { prog.stop(); return pane.isConnected && fail(e, q$("#snapv")); }
+    if (!pane.isConnected) return prog.stop();
+    prog.at(4);
+  }
   if (d.status !== "ok") {
-    body.innerHTML = `<div class="callout">Alpha Vantage doesn't have a transcript for ${esc(co.ticker)}'s ${esc(c.label)} call (reported ${fmtDate(c.reportedDate)}). Some smaller companies and very recent calls aren't covered; try another quarter.</div>`;
+    prog?.stop();
+    q$("#snapv").innerHTML = `<div class="callout">Alpha Vantage doesn't have a transcript for ${esc(co.ticker)}'s ${esc(c.label)} call (reported ${fmtDate(c.reportedDate)}). Some smaller companies and very recent calls aren't covered; try another quarter.</div>`;
     return;
   }
   const turns = d.transcript.turns;
   const v = d.summary ? C.verifySummary(d.summary.data, turns) : null;
-  if (!d.summary) memo.delete(`call:${co.ticker}:${c.key}`);     // let "Try again" ask the API again
-  body.innerHTML = `<div id="snapv">${v ? snapshotHtml(co, c, v, d.summary, turns) : `<div class="callout warn-c">The snapshot couldn't be written just now${d.summaryError?.code === "gem_quota" ? " (today's free AI quota is used up)" : " (the free AI service was busy)"}. The full transcript is ready below.
-      <button class="btn sm primary" id="retry" style="margin-left:8px">Try again</button></div>`}</div>
-    <div id="txv" hidden>${transcriptHtml(d.transcript, c)}</div>`;
-  if (!v) { showView("tx"); const r = q$("#retry"); if (r) r.addEventListener("click", () => companyPage(co.ticker, "call", c.key)); q$("#snapv").hidden = false; }
+  if (d.summary) doneCalls.set(key, d);
+  prog?.finish();
+  if (!q$("#txfind")) txReady(d.transcript);
+  q$("#snapv").innerHTML = v ? snapshotHtml(co, c, v, d.summary, turns) : `<div class="callout warn-c">The snapshot couldn't be written just now${d.summaryError?.code === "gem_quota" ? " (today's free AI quota is used up)" : " (the free AI service was busy)"}. The full transcript is ready.
+      <button class="btn sm primary" id="retry" style="margin-left:8px">Try again</button> <button class="btn sm" id="seetx">Read the transcript</button></div>`;
+  if (!v) { q$("#retry")?.addEventListener("click", () => companyPage(co.ticker, "call", c.key)); q$("#seetx")?.addEventListener("click", () => showView("tx")); }
+
+  function txReady(tr) {
+    q$("#txv").innerHTML = transcriptHtml(tr, c);
+    const fi = q$("#txfind");
+    let tmr = null;
+    fi.addEventListener("input", () => { clearTimeout(tmr); tmr = setTimeout(() => findTx(fi, tr.turns), 140); });
+  }
+  function findTx(fi, turns) {
+    const term = fi.value.trim();
+    let hits = 0;
+    body.querySelectorAll(".turn").forEach((el) => {
+      const i = +el.dataset.i, p = el.querySelector("p"), text = turns[i].content;
+      if (!term) { if (p.querySelector("mark")) p.textContent = text; el.hidden = false; return; }
+      const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+      const m = text.match(re);
+      el.hidden = !m; hits += m ? m.length : 0;
+      p.innerHTML = m ? esc(text).replace(new RegExp(esc(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), (x) => `<mark>${x}</mark>`) : esc(text);
+    });
+    q$("#txcount").textContent = term ? `${hits} match${hits === 1 ? "" : "es"}` : "";
+  }
 
   body.addEventListener("click", (e) => {
     const b = e.target.closest(".src-btn");
@@ -283,28 +375,12 @@ async function callTab(pane, co, calls, qKey) {
     const el = document.getElementById(`turn-${i}`);
     if (!el) return;
     const p = el.querySelector("p");
-    p.innerHTML = highlight(turns[i].content, quote);
+    p.innerHTML = highlight(d.transcript.turns[i].content, quote);
     el.scrollIntoView({ behavior: "smooth", block: "start" });
     el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1600);
   };
   body.addEventListener("click", (e) => { const a = e.target.closest("[data-jump]"); if (a) { e.preventDefault(); jump(+a.dataset.jump, a.dataset.q); } });
 
-  const fi = q$("#txfind");
-  let tmr = null;
-  if (fi) fi.addEventListener("input", () => { clearTimeout(tmr); tmr = setTimeout(findTx, 140); });
-  function findTx() {
-    const term = fi.value.trim();
-    let hits = 0;
-    body.querySelectorAll(".turn").forEach((el) => {
-      const i = +el.dataset.i, p = el.querySelector("p"), text = turns[i].content;
-      if (!term) { if (p.querySelector("mark")) p.textContent = text; el.hidden = false; return; }
-      const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-      const m = text.match(re);
-      el.hidden = !m; hits += m ? m.length : 0;
-      p.innerHTML = m ? esc(text).replace(new RegExp(esc(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), (x) => `<mark>${x}</mark>`) : esc(text);
-    });
-    q$("#txcount").textContent = term ? `${hits} match${hits === 1 ? "" : "es"}` : "";
-  }
   live(`${co.ticker} ${c.label} call loaded`);
 }
 
@@ -374,8 +450,14 @@ function transcriptHtml(tr, c) {
 // ----------------------------------------------------------------- tab 2: market reaction
 async function reactionTab(pane, co, calls) {
   const q$ = (sel) => pane.querySelector(sel);
-  pane.innerHTML = `<p class="muted"><span class="spin"></span>Loading prices, consensus and SEC filings…</p>`;
-  const [e, px, spy, sec] = await Promise.all([earnings(co.ticker), prices(co.ticker), prices("SPY").catch(() => []), secData(co).catch(() => null)]);
+  pane.innerHTML = `<div class="card" style="padding:18px 22px" id="rxprog"></div>`;
+  const prog = progress(q$("#rxprog"), [["EPS estimates and actuals (Alpha Vantage)", 1], [`${co.ticker} daily prices (Yahoo Finance)`, 3], ["S&P 500 prices for comparison (SPY)", 3],
+    ["Revenue and GAAP EPS from the 10-Qs and 10-Ks (SEC EDGAR)", 4], ["Lining up each report with its price move", 1]], `${co.ticker} · market reaction`);
+  prog.at(0);
+  const tick = (i) => (x) => { prog.mark(i); return x; };
+  const [e, px, spy, sec] = await Promise.all([earnings(co.ticker).then(tick(0)), prices(co.ticker).then(tick(1)), prices("SPY").catch(() => []).then(tick(2)),
+    secData(co).catch(() => null).then(tick(3))]);
+  prog.finish();
   if (!pane.isConnected) return;
   const h = C.history((e.quarterlyEarnings || []).slice(0, 24), px, spy, sec, co.fye).filter((r) => r.reportedDate <= new Date().toISOString().slice(0, 10));
   const s = C.stats(h);
@@ -466,12 +548,17 @@ function bindChartTips(root, rows) {
 // ----------------------------------------------------------------- tab 3: guidance scorecard
 async function guidanceTab(pane, co, calls) {
   const q$ = (sel) => pane.querySelector(sel);
-  pane.innerHTML = `<p class="muted"><span class="spin"></span>Loading analyzed calls and SEC filings…</p>`;
+  pane.innerHTML = `<div class="card" style="padding:18px 22px" id="gdprog"></div>`;
   const recent = calls.slice(0, 8);
+  const prog = progress(q$("#gdprog"), [[`Loading the ${recent.length} most recent calls that are already analyzed`, 3], ["Reported results from the 10-Qs and 10-Ks (SEC EDGAR)", 4],
+    ["Adjusted EPS history (Alpha Vantage)", 1], ["Grading every target against what was reported", 1]], `${co.ticker} · guidance scorecard`);
+  prog.at(0);
+  const tick = (i) => (x) => { prog.mark(i); return x; };
   const [sec, e, cached] = await Promise.all([
-    secData(co), earnings(co.ticker),
-    Promise.all(recent.map((c) => callData(co.ticker, c, true).catch(() => null))),
+    secData(co).then(tick(1)), earnings(co.ticker).then(tick(2)),
+    Promise.all(recent.map((c) => callData(co.ticker, c, true).catch(() => null))).then(tick(0)),
   ]);
+  prog.finish();
   if (!pane.isConnected) return;
   const draw = (results) => {
     if (!pane.isConnected) return;
@@ -517,7 +604,7 @@ async function guidanceTab(pane, co, calls) {
       more.disabled = true;
       const batch = todo.slice(0, 4);
       for (const [k, c] of batch.entries()) {
-        q$("#moreprog").innerHTML = `<span class="spin"></span>Analyzing ${esc(c.label)} (${k + 1} of ${batch.length})…`;
+        q$("#moreprog").innerHTML = `<b>Analyzing ${esc(c.label)}</b> (${k + 1} of ${batch.length}): fetching the transcript, then writing and checking the snapshot. Usually about a minute each.<div class="pbar"><span style="width:${Math.round((k / batch.length) * 100)}%"></span></div>`;
         try { const d = await callData(co.ticker, c); results[recent.indexOf(c)] = d; }
         catch (err) { q$("#moreprog").textContent = err.message; if (err.status === 429) break; }
       }

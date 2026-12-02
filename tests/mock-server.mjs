@@ -102,6 +102,13 @@ http.createServer(async (req, res) => {
   if (p === "/api/call") {
     const q = u.searchParams.get("q");
     if (q === "2025Q3") return send(res, 200, { status: "ok", ticker: "ACME", quarter: q, transcript: { quarter: q, turns }, summary });
+    if (q === "2025Q2") {   // a call nobody has opened yet: queued while "fetching", then the transcript, then a slow snapshot
+      const st = (globalThis.q2 ||= { polls: 0 });
+      if (u.searchParams.get("cached") === "1") return send(res, 200, st.done ? { status: "ok", transcript: { quarter: q, turns }, summary } : { status: "not_cached" });
+      if (u.searchParams.get("summary") === "0") return send(res, 200, ++st.polls < 3 ? { status: "queued" } : { status: "ok", ticker: "ACME", quarter: q, transcript: { quarter: q, turns }, summary: null });
+      await new Promise((r) => setTimeout(r, 6000)); st.done = true;
+      return send(res, 200, { status: "ok", ticker: "ACME", quarter: q, transcript: { quarter: q, turns }, summary });
+    }
     if (u.searchParams.get("cached") === "1") return send(res, 200, { status: "not_cached" });
     return send(res, 200, { status: "unavailable" });
   }
