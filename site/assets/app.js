@@ -1,5 +1,5 @@
 // Earnings Call Analyzer - front end. Routing, data loading and rendering; the maths lives in core.js.
-import * as C from "./core.js?v=9";
+import * as C from "./core.js?v=10";
 
 const app = document.getElementById("app");
 const DEFAULT_API = "https://earnings-call-api.rajgandhij.workers.dev";
@@ -482,7 +482,7 @@ async function keyNumbers(co, c) {
   const cell = (k, v, sub) => `<div class="kn-c"><div class="k">${k}</div><div class="v num">${v}</div>${sub ? `<div class="note">${sub}</div>` : ""}</div>`;
   const fl = row.revenue ? C.filingUrl(co.cik, row.revenue.accn) : null;
   return `<div class="kn-g">
-      ${cell("Revenue", row.revenue ? (fl ? `<a href="${fl}" target="_blank" rel="noopener">${big(row.revenue.val, row.revenue.cur)}</a>` : big(row.revenue.val, row.revenue.cur)) + (row.revenue.derived ? "*" : "") : "—", row.revenueYoY != null ? `${pct(row.revenueYoY)} year over year` : "")}
+      ${!row.revenue && co.foreign ? cell("Revenue", "—", "foreign filers report quarterly figures only in their press release (6-K); see the snapshot") : cell("Revenue", row.revenue ? (fl ? `<a href="${fl}" target="_blank" rel="noopener">${big(row.revenue.val, row.revenue.cur)}</a>` : big(row.revenue.val, row.revenue.cur)) + (row.revenue.derived ? "*" : "") : "—", row.revenueYoY != null ? `${pct(row.revenueYoY)} year over year` : ""))}
       ${cell("Adjusted EPS", usd(row.epsActual), row.epsEst != null ? `vs ${usd(row.epsEst)} consensus${row.result ? ` · <span class="res ${row.result.split(" ")[0]}">${row.result}</span>` : ""}` : "")}
       ${cell("GAAP diluted EPS", row.epsGaap ? usd(row.epsGaap.val) : "—", row.epsGaap ? "10-Q / 10-K" : "")}
       ${cell("Stock, 1 day", row.move ? `<span class="${cls(row.move.r1)}">${pct(row.move.r1)}</span>` : "—", row.move?.x1 != null ? `${pct(row.move.x1)} vs S&amp;P 500 · ${esc(row.move.timing)}` : "")}

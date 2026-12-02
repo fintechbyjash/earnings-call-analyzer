@@ -182,4 +182,14 @@ t("year-over-year uses the restated prior year from the same filing", () => {
   assert.equal(sr.q.find((x) => x.end === "2025-09-30").val, 7.5e6);     // the table still shows what was first reported for that quarter
 });
 
+t("table numbers in millions", () => {
+  const t2 = [{ speaker: "Press release", title: "", content: "(dollars in millions, except per share amounts)\nNet earnings attributable to Berkshire shareholders $ 22,112 $ 30,796" }];
+  const v = C.verifySummary({ sections: [{ title: "Results", points: [
+    { text: "Net earnings attributable to Berkshire shareholders were $22,112 million, vs $30,796 million.", quote: "Net earnings attributable to Berkshire shareholders $ 22,112 $ 30,796", turn: 0 },
+    { text: "Net earnings were $22,113 million.", quote: "Net earnings attributable to Berkshire shareholders $ 22,112 $ 30,796", turn: 0 } ] }] }, t2);
+  assert.equal(v.sections[0].points.length, 1);
+  assert.equal(C.unsupported("$22.1 billion", "revenue of 22,112", [1e6]).length, 1);   // rounding still fails
+  assert.deepEqual(C.tableScales([{ content: "no units" }]), []);
+});
+
 console.log(`\n${n} test groups passed`);

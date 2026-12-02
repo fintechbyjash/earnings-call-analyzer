@@ -109,14 +109,25 @@ export function numbers(text) {
   return out;
 }
 
-const close = (a, b) => Math.abs(a - b) <= 1e-9 + 0.0005 * Math.max(Math.abs(a), Math.abs(b));
+const close = (a, b) => Math.abs(a - b) <= 1e-9 + 1e-9 * Math.max(Math.abs(a), Math.abs(b));   // same number, any notation; no rounding allowed
 
 export function numberIn(n, pool) { return pool.some((p) => p.kind === n.kind && close(p.v, n.v)); }
 
-// Numbers in `text` that are NOT said in `source`.
-export function unsupported(text, source) {
+// Numbers in `text` that are NOT said in `source`. scales: multipliers a bare number in the source may stand for,
+// e.g. [1e6] when the document's tables are labelled "(in millions)", so a table cell "22,112" supports "$22,112 million".
+export function unsupported(text, source, scales = []) {
   const pool = numbers(source);
+  for (const k of scales) for (const p of pool.slice()) if (p.kind === "num" && !/\b(million|billion|thousand|trillion|mn|bn|mm|tn|[bmk])\b/i.test(p.raw)) pool.push({ ...p, v: p.v * k });
   return numbers(text).filter((n) => !numberIn(n, pool));
+}
+// What the document says its bare table numbers are in.
+export function tableScales(turns) {
+  const all = turns.map((t) => t.content).join(" ");
+  const out = [];
+  if (/in millions|\(millions\)|millions of (?:u\.s\. )?dollars|\$ ?millions/i.test(all)) out.push(1e6);
+  if (/in thousands|\(thousands\)|thousands of (?:u\.s\. )?dollars|\$ ?thousands|000s omitted/i.test(all)) out.push(1e3);
+  if (/in billions|\(billions\)/i.test(all)) out.push(1e9);
+  return out;
 }
 
 // Years ("through 2054") are claims too, but a line may name the call's own year without quoting it,
@@ -148,12 +159,13 @@ export function checkMetricKey(g) {
 export function verifySummary(data, turns) {
   const removed = [];
   const allText = turns.map((t) => t.content).join(" ");
+  const scales = tableScales(turns);
   let total = 0, kept = 0;
   const check = (p, where) => {
     total++;
     const f = findQuote(p.quote, turns, Number.isInteger(p.turn) ? p.turn : -1);
     if (!f.ok) { removed.push({ where, text: p.text, why: f.why }); return null; }
-    const bad = unsupported(p.text, p.quote);
+    const bad = unsupported(p.text, p.quote, scales);
     if (bad.length) { removed.push({ where, text: p.text, why: `${bad.map((b) => b.raw).join(", ")} isn't in the quoted passage` }); return null; }
     const badY = years(p.text).filter((y) => !allText.includes(y));
     if (badY.length) { removed.push({ where, text: p.text, why: `${badY.join(", ")} isn't in the transcript` }); return null; }
@@ -176,6 +188,7 @@ export function verifySummary(data, turns) {
     const f = findQuote(g.quote, turns, Number.isInteger(g.turn) ? g.turn : -1);
     if (!f.ok) { removed.push({ where: "Guidance", text: g.metric_label, why: f.why }); return null; }
     const pool = numbers(g.quote);
+    for (const k of scales) for (const p of pool.slice()) if (p.kind === "num" && !/\b(million|billion|thousand|trillion|mn|bn|mm|tn|[bmk])\b/i.test(p.raw)) pool.push({ ...p, v: p.v * k });
     const scale = g.unit === "usd_millions" ? 1e6 : 1;
     const kind = g.unit === "percent" ? "pct" : "num";
     for (const v of [g.low, g.high]) {
