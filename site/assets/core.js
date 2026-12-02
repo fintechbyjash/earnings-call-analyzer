@@ -117,9 +117,13 @@ const KEY_RULES = {
   capex: (l) => /capex|capital expenditure|capital spend|capital investment/.test(l),
   free_cash_flow: (l) => /free cash flow|fcf/.test(l),
 };
+const KEY_UNITS = { revenue: "usd_millions", revenue_growth: "percent", eps_adjusted: "usd_per_share", eps_gaap: "usd_per_share",
+  gross_margin: "percent", operating_margin: "percent", capex: "usd_millions", free_cash_flow: "usd_millions" };
 export function checkMetricKey(g) {
-  const rule = KEY_RULES[g.metric_key];
-  return rule && !rule(String(g.metric_label || "").toLowerCase()) ? { ...g, metric_key: "other" } : g;
+  const rule = KEY_RULES[g.metric_key], label = String(g.metric_label || "").toLowerCase();
+  const growthOfLevel = /growth|grow|increase|decline/.test(label) && g.metric_key !== "revenue_growth";
+  const bad = (rule && !rule(label)) || (KEY_UNITS[g.metric_key] && KEY_UNITS[g.metric_key] !== g.unit) || (growthOfLevel && g.unit === "percent");
+  return bad ? { ...g, metric_key: "other" } : g;
 }
 
 // ----------------------------------------------------------------- checking the AI summary

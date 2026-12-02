@@ -124,9 +124,11 @@ t("history + guidance grading", () => {
 
 t("metric keys must match the label; years must be in the transcript", () => {
   assert.equal(C.checkMetricKey({ metric_key: "revenue", metric_label: "Consolidated Adjusted EBITDA" }).metric_key, "other");
-  assert.equal(C.checkMetricKey({ metric_key: "revenue", metric_label: "Total revenue" }).metric_key, "revenue");
-  assert.equal(C.checkMetricKey({ metric_key: "eps_adjusted", metric_label: "Adjusted EPS" }).metric_key, "eps_adjusted");
-  assert.equal(C.checkMetricKey({ metric_key: "operating_margin", metric_label: "Adjusted EBITDA margin" }).metric_key, "other");
+  assert.equal(C.checkMetricKey({ metric_key: "revenue", metric_label: "Total revenue", unit: "usd_millions" }).metric_key, "revenue");
+  assert.equal(C.checkMetricKey({ metric_key: "eps_adjusted", metric_label: "Adjusted EPS", unit: "usd_per_share" }).metric_key, "eps_adjusted");
+  assert.equal(C.checkMetricKey({ metric_key: "operating_margin", metric_label: "Adjusted EBITDA margin", unit: "percent" }).metric_key, "other");
+  assert.equal(C.checkMetricKey({ metric_key: "eps_adjusted", metric_label: "Earnings per share growth", unit: "percent" }).metric_key, "other");
+  assert.equal(C.checkMetricKey({ metric_key: "gross_margin", metric_label: "Gross margin", unit: "percent" }).metric_key, "gross_margin");
   const v = C.verifySummary({ sections: [{ title: "Results", points: [
     { text: "Revenue was $4.5 billion, guided through 2031.", quote: "Total revenue was $4.5 billion, up 8% year-over-year.", turn: 1 },
     { text: "Revenue was $4.5 billion in fiscal 2026.", quote: "Total revenue was $4.5 billion, up 8% year-over-year.", turn: 1 } ] }] }, turns);
