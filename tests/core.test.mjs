@@ -192,4 +192,12 @@ t("table numbers in millions", () => {
   assert.deepEqual(C.tableScales([{ content: "no units" }]), []);
 });
 
+t("fiscal year changes use the year in effect", () => {
+  const recent = { form: ["10-Q", "10-K", "10-Q", "10-K"], reportDate: ["2026-09-25", "2026-05-29", "2026-02-27", "2025-05-30"] };
+  const f = C.fyeResolver(recent, "1231");
+  assert.equal(C.fiscalQuarter("2026-02-27", f("2026-02-27")).label, "Q3 FY2026");   // year ending May 2026
+  assert.equal(C.fiscalQuarter("2025-08-29", f("2025-08-29")).label, "Q1 FY2026");
+  assert.equal(C.fiscalQuarter("2026-09-25", f("2026-09-25")).label, "Q3 FY2026");   // new December year, no 10-K yet
+});
+
 console.log(`\n${n} test groups passed`);

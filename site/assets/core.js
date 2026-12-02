@@ -29,6 +29,16 @@ export const fyeMonth = (fye = "1231") => { const m = Number(String(fye).padStar
 export const splitYear = (fye) => fyeMonth(fye) === 1;
 export function quarterLabel(f, fye) { return splitYear(fye) ? `Q${f.fq} FY${f.fy - 1}/${String(f.fy).slice(2)}` : `Q${f.fq} FY${f.fy}`; }
 
+// The fiscal year end in effect for a given period. Companies sometimes change fiscal year (Aehr moved from May to
+// December in 2026); each quarter belongs to the year of the next annual report (10-K / 20-F) that covers it.
+export function fyeResolver(recent, current = "1231") {
+  const ends = (recent?.form || []).map((f, i) => (/^(10-K|20-F|40-F|10-KT)$/.test(f) ? recent.reportDate?.[i] : null)).filter(Boolean).sort();
+  return (periodEnd) => {
+    const next = ends.find((e) => e >= periodEnd && daysBetween(periodEnd, e) <= 380);
+    return next ? next.slice(5, 7) + next.slice(8, 10) : current;
+  };
+}
+
 // Quarter labels to try with the transcript source, most likely first.
 export function quarterKeys(periodEnd, fye) {
   const f = fiscalQuarter(periodEnd, fye);
@@ -374,10 +384,10 @@ export function attachReleases(rows, recent) {
 // ----------------------------------------------------------------- history table
 // rows: Alpha Vantage quarterlyEarnings; px / spy: parsePrices output; sec: {revenue, epsDil} merged series.
 export function history(rows, px, spy, sec, fye) {
-  const out = [];
+  const out = [], fyeOf = typeof fye === "function" ? fye : () => fye;
   for (const r of rows) {
     if (!r.reportedDate || !r.fiscalDateEnding) continue;
-    const fq = fiscalQuarter(r.fiscalDateEnding, fye);
+    const fq = fiscalQuarter(r.fiscalDateEnding, fyeOf(r.fiscalDateEnding));
     const n = (x) => (x == null || x === "None" || x === "" || !isFinite(+x) ? null : +x);
     const rev = sec?.revenue ? near(sec.revenue.q, r.fiscalDateEnding) : null;
     const revPY = rev && !rev.derived ? priorYear(sec.revenue, rev) : rev ? near(sec.revenue.q, iso(new Date(toDate(rev.end).getTime() - 364 * DAY)), 12) : null;

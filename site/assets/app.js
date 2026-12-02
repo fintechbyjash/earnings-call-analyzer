@@ -103,7 +103,8 @@ const company = (t) => once(`co:${t}`, async () => {
   const sub = await api(`/api/sec/submissions?cik=${hit.cik}`);
   const recent = sub.filings?.recent || null;
   const foreign = !!recent?.form?.some((f) => f === "20-F" || f === "40-F") && !recent.form.includes("10-K");
-  return { ...hit, name: sub.name || hit.name, fye: sub.fiscalYearEnd || "1231", sic: sub.sicDescription || "", recent, foreign };
+  const fye = sub.fiscalYearEnd || "1231";
+  return { ...hit, name: sub.name || hit.name, fye, fyeOf: C.fyeResolver(recent, fye), sic: sub.sicDescription || "", recent, foreign };
 });
 
 const earnings = (t) => once(`earn:${t}`, () => poll(`/api/earnings?t=${t}`, note));
@@ -126,9 +127,10 @@ async function callList(co) {
   const todayIso = new Date().toISOString().slice(0, 10);
   return rows.filter((r) => r.reportedDate && r.reportedDate <= todayIso && r.fiscalDateEnding)
     .slice(0, 12).map((r) => {
-      const f = C.fiscalQuarter(r.fiscalDateEnding, co.fye);
-      return { ...f, periodEnd: r.fiscalDateEnding, reportedDate: r.reportedDate, reportTime: r.reportTime, accn: r.accn || "",
-               cq: C.quarterKeys(r.fiscalDateEnding, co.fye).slice(1).join(",") };
+      const fy = co.fyeOf(r.fiscalDateEnding);
+      const f = C.fiscalQuarter(r.fiscalDateEnding, fy);
+      return { ...f, fye: fy, periodEnd: r.fiscalDateEnding, reportedDate: r.reportedDate, reportTime: r.reportTime, accn: r.accn || "",
+               cq: C.quarterKeys(r.fiscalDateEnding, fy).slice(1).join(",") };
     });
 }
 
@@ -477,7 +479,7 @@ function snapshotHtml(co, c, v, summary, turns) {
 // The quarter's headline numbers from the filings and market data (the call itself may not state them).
 async function keyNumbers(co, c) {
   const [er, px, spy, sec] = await Promise.all([earnRows(co), prices(co.ticker).catch(() => []), prices("SPY").catch(() => []), secData(co).catch(() => null)]);
-  const row = C.history(er.rows, px, spy, sec, co.fye).find((r) => r.key === c.key);
+  const row = C.history(er.rows, px, spy, sec, co.fyeOf).find((r) => r.key === c.key);
   if (!row) return "";
   const cell = (k, v, sub) => `<div class="kn-c"><div class="k">${k}</div><div class="v num">${v}</div>${sub ? `<div class="note">${sub}</div>` : ""}</div>`;
   const fl = row.revenue ? C.filingUrl(co.cik, row.revenue.accn) : null;
@@ -522,7 +524,7 @@ async function reactionTab(pane, co, calls) {
   const e = { quarterlyEarnings: er.rows };
   prog.finish();
   if (!pane.isConnected) return;
-  const h = C.history((e.quarterlyEarnings || []).slice(0, 24), px, spy, sec, co.fye).filter((r) => r.reportedDate <= new Date().toISOString().slice(0, 10));
+  const h = C.history((e.quarterlyEarnings || []).slice(0, 24), px, spy, sec, co.fyeOf).filter((r) => r.reportedDate <= new Date().toISOString().slice(0, 10));
   const s = C.stats(h);
   const sel = location.hash.split("/")[4];
   const chartRows = h.filter((r) => r.move).slice(0, 16).reverse();
@@ -640,7 +642,7 @@ async function guidanceTab(pane, co, calls) {
         done.push(c);
         const v = C.verifySummary(d.summary.data, d.transcript.turns);
         const shift = C.fyShiftFor(c, d.transcript.quarter);
-        for (const g of v.guidance) items.push(C.gradeGuidance(g, c, sec, e.quarterlyEarnings, co.fye, shift));
+        for (const g of v.guidance) items.push(C.gradeGuidance(g, c, sec, e.quarterlyEarnings, c.fye || co.fye, shift));
       } else if (!d || d.status !== "unavailable") todo.push(c);
     });
     const shown = items.filter((x) => x.status !== "skip");
