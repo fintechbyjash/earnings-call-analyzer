@@ -157,7 +157,8 @@ async function av(env, params) {
   const r = await fetch(`https://www.alphavantage.co/query?${qs}`, { headers: { "User-Agent": "EarningsCallAnalyzer" } });
   if (!r.ok) throw httpErr(502, `Alpha Vantage answered ${r.status}.`);
   const d = await r.json();
-  const note = d.Note || d.Information || d["Error Message"];
+  const note = String(d.Note || d.Information || d["Error Message"] || "").split(env.ALPHAVANTAGE_API_KEY).join("[key]")
+    .replace(/We have detected your API key as \S+ and our/i, "Our");
   if (note) {
     if (/rate limit|requests per day|premium|frequency/i.test(note)) throw httpErr(429, `Alpha Vantage: ${note}`, "av_quota");
     throw httpErr(404, `Alpha Vantage: ${note}`, "av_error");
