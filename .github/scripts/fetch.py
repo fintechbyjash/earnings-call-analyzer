@@ -60,10 +60,14 @@ try:
         body["data"] = av({"function": "EARNINGS", "symbol": TICKER})
         print("quarters:", len(body["data"].get("quarterlyEarnings") or []))
     elif KIND == "transcript":
-        d = av({"function": "EARNINGS_CALL_TRANSCRIPT", "symbol": TICKER, "quarter": Q})
-        if not d.get("transcript") and CQ and CQ != Q:      # fiscal label didn't match; try the calendar quarter
-            time.sleep(1.5)
-            d = av({"function": "EARNINGS_CALL_TRANSCRIPT", "symbol": TICKER, "quarter": CQ})
+        # the same quarter can be filed under another label: start-year fiscal naming (retailers), or the calendar quarter
+        for i, label in enumerate([Q] + [c for c in CQ.split(",") if c and c != Q][:2]):
+            if i:
+                time.sleep(1.5)
+            d = av({"function": "EARNINGS_CALL_TRANSCRIPT", "symbol": TICKER, "quarter": label})
+            if d.get("transcript"):
+                d["quarter"] = label
+                break
         body["data"] = d
         print("turns:", len(d.get("transcript") or []), "quarter:", d.get("quarter"))
     else:

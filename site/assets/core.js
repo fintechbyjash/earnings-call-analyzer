@@ -14,11 +14,28 @@ export function fiscalQuarter(periodEnd, fye = "1231") {
   const d = toDate(periodEnd);
   let y = d.getUTCFullYear(), m = d.getUTCMonth() + 1;
   if (d.getUTCDate() <= 7) { m -= 1; if (m === 0) { m = 12; y -= 1; } }
-  const fyeMonth = Math.min(12, Math.max(1, Number(String(fye).padStart(4, "0").slice(0, 2)) || 12));
-  const k = (m - fyeMonth + 12) % 12;              // months after the fiscal year ended: 1-3 = Q1 ... 0 = Q4
+  const fm = fyeMonth(fye);
+  const k = (m - fm + 12) % 12;                    // months after the fiscal year ended: 1-3 = Q1 ... 0 = Q4
   const fq = k === 0 ? 4 : Math.ceil(k / 3);
-  const fy = k === 0 ? y : (m > fyeMonth ? y + 1 : y);
-  return { fy, fq, key: `${fy}Q${fq}`, label: `Q${fq} FY${fy}` };
+  const fy = k === 0 ? y : (m > fm ? y + 1 : y);
+  const out = { fy, fq, key: `${fy}Q${fq}` };
+  out.label = quarterLabel(out, fye);
+  return out;
+}
+
+// Fiscal years ending in January are named either way: Walmart and Nvidia call the year ending Jan 2027 "fiscal 2027",
+// most other retailers (Victoria's Secret, Target, Home Depot) call it "fiscal 2026". Such labels show both years.
+export const fyeMonth = (fye = "1231") => { const m = Number(String(fye).padStart(4, "0").slice(0, 2)) || 12, d = Number(String(fye).slice(-2)) || 31; return d <= 7 ? (m === 1 ? 12 : m - 1) : m; };
+export const splitYear = (fye) => fyeMonth(fye) === 1;
+export function quarterLabel(f, fye) { return splitYear(fye) ? `Q${f.fq} FY${f.fy - 1}/${String(f.fy).slice(2)}` : `Q${f.fq} FY${f.fy}`; }
+
+// Quarter labels to try with the transcript source, most likely first.
+export function quarterKeys(periodEnd, fye) {
+  const f = fiscalQuarter(periodEnd, fye);
+  const keys = [f.key];
+  if (splitYear(fye)) keys.push(`${f.fy - 1}Q${f.fq}`);
+  keys.push(calendarQuarter(periodEnd));
+  return [...new Set(keys)];
 }
 
 export function calendarQuarter(periodEnd) {
@@ -315,11 +332,21 @@ export function stats(h) {
 }
 
 // ----------------------------------------------------------------- guidance scorecard
+// How the company numbers its fiscal years, from the quarter label the transcript was found under.
+export function fyShiftFor(call, transcriptQuarter) {
+  const m = /^(\d{4})Q([1-4])$/.exec(transcriptQuarter || "");
+  if (!m || Number(m[2]) !== call.fq) return 0;
+  const d = call.fy - Number(m[1]);
+  return d === 0 || d === 1 ? d : 0;
+}
+
 // actuals = { revenue, epsDil, grossProfit, opIncome, capex } merged SEC series, earnings = AV quarterly rows.
-export function gradeGuidance(g, call, actuals, earnings, fye) {
-  const res = { ...g, callKey: call.key, callLabel: call.label, callDate: call.reportedDate };
+// fyShift: add to the company's own fiscal-year number to get ours (1 for retailers that name a year by its start).
+export function gradeGuidance(g0, call, actuals, earnings, fye, fyShift = 0) {
+  const g = { ...g0, fiscal_year: g0.fiscal_year + fyShift };
+  const res = { ...g0, callKey: call.key, callLabel: call.label, callDate: call.reportedDate };
   const isQ = g.fiscal_quarter >= 1 && g.fiscal_quarter <= 4;
-  res.periodLabel = isQ ? `Q${g.fiscal_quarter} FY${g.fiscal_year}` : `FY${g.fiscal_year}`;
+  res.periodLabel = isQ ? `Q${g0.fiscal_quarter} FY${g0.fiscal_year}` : `FY${g0.fiscal_year}`;
   const callFq = fiscalQuarter(call.periodEnd, fye);
   if (g.fiscal_year < callFq.fy || (isQ && g.fiscal_year === callFq.fy && g.fiscal_quarter <= callFq.fq)) {
     return { ...res, status: "skip", note: "Period is not after the call's quarter, so this isn't guidance." };

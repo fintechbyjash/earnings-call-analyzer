@@ -18,6 +18,7 @@ t("fiscal quarters: calendar year, Apple (Sept FYE), 52/53-week drift, Walmart (
   assert.equal(C.fiscalQuarter("2025-06-30", "0630").key, "2025Q4");   // Microsoft
   assert.equal(C.fiscalQuarter("2025-09-30", "0630").key, "2026Q1");
   assert.equal(C.calendarQuarter("2024-12-28"), "2024Q4");
+  assert.equal(C.fiscalQuarter("2025-04-30", "0131").label, "Q1 FY2025/26");
 });
 
 t("numbers: units, years and labels", () => {
@@ -134,6 +135,23 @@ t("metric keys must match the label; years must be in the transcript", () => {
     { text: "Revenue was $4.5 billion in fiscal 2026.", quote: "Total revenue was $4.5 billion, up 8% year-over-year.", turn: 1 } ] }] }, turns);
   assert.equal(v.sections[0].points.length, 1);
   assert.deepEqual(C.years("through 2054, $2025 and 2025%"), ["2054"]);
+});
+
+t("January fiscal years: both naming conventions", () => {
+  assert.deepEqual(C.quarterKeys("2026-08-01", "0131"), ["2027Q2", "2026Q2", "2026Q3"]);
+  assert.deepEqual(C.quarterKeys("2026-07-31", "0130"), ["2027Q2", "2026Q2", "2026Q3"]);
+  assert.equal(C.fiscalQuarter("2026-07-31", "0130").label, "Q2 FY2026/27");
+  assert.deepEqual(C.quarterKeys("2025-09-30", "1231"), ["2025Q3"]);
+  assert.deepEqual(C.quarterKeys("2025-03-29", "0928"), ["2025Q2", "2025Q1"]);
+  assert.equal(C.fyShiftFor({ fy: 2027, fq: 2 }, "2026Q2"), 1);
+  assert.equal(C.fyShiftFor({ fy: 2027, fq: 2 }, "2027Q2"), 0);
+  assert.equal(C.fyShiftFor({ fy: 2027, fq: 2 }, "2026Q3"), 0);
+  // "fiscal 2026" revenue guidance from a start-year retailer is graded against the year ending Jan 2027
+  const rev = C.secSeries({ taxonomy: "us-gaap", tag: "Revenues", units: { USD: [{ start: "2026-02-01", end: "2027-01-30", val: 7000e6, form: "10-K", filed: "2027-03-15", accn: "a" }] } });
+  const call = { key: "2027Q2", label: "Q2 FY2026/27", reportedDate: "2026-09-03", periodEnd: "2026-08-01", fy: 2027, fq: 2 };
+  const g = { metric_key: "revenue", metric_label: "Net sales", basis: "unspecified", unit: "usd_millions", fiscal_year: 2026, fiscal_quarter: 0, low: 6800, high: 6900 };
+  assert.equal(C.gradeGuidance(g, call, { revenue: rev }, [], "0130", 1).status, "above");
+  assert.equal(C.gradeGuidance(g, call, { revenue: rev }, [], "0130", 0).status, "skip");
 });
 
 console.log(`\n${n} test groups passed`);

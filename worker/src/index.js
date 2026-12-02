@@ -28,7 +28,7 @@ import { PROMPT, SCHEMA } from "./prompt.js";
 
 const TICKER = /^[A-Z][A-Z0-9.\-]{0,9}$/;
 const QUARTER = /^(20[1-3]\d)Q([1-4])$/;
-const AV_DAILY = 23;           // free key: 25 requests a day; the fallback quarter can use a second one
+const AV_DAILY = 24;           // free key: 25 requests a day (each label a transcript fetch may try counts)
 const GEMINI_DAILY = 200;      // safety stop; the free tier is smaller per model and falls through to the next
 const PER_IP_HOURLY = 12;      // uncached calls one visitor can start per hour
 
@@ -167,7 +167,10 @@ async function dispatch(env, inputs) {
   if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
   const jobKey = `job:${inputs.kind}:${inputs.ticker}:${inputs.q || ""}`;
   if (await env.CACHE.get(jobKey)) return { status: "queued" };
-  if (!(await bump(env, `avc:${today()}`, AV_DAILY)))
+  const cost = 1 + (inputs.cq ? inputs.cq.split(",").length : 0);   // worst case: every label is tried
+  let okQuota = true;
+  for (let i = 0; i < cost && okQuota; i++) okQuota = await bump(env, `avc:${today()}`, AV_DAILY);
+  if (!okQuota)
     throw httpErr(429, "Today's free Alpha Vantage quota is used up (25 requests a day). Anything already analyzed still opens; new requests work again tomorrow.", "av_quota");
   const r = await fetch(`https://api.github.com/repos/${env.GH_REPO}/actions/workflows/fetch.yml/dispatches`, {
     method: "POST",
@@ -216,7 +219,7 @@ async function store(req, env) {
     const d = b.data || {};
     const turns = (d.transcript || []).map((x) => ({ speaker: String(x.speaker || "").trim(), title: String(x.title || "").trim(), content: String(x.content || "").trim(),
                                                     sentiment: x.sentiment != null ? Number(x.sentiment) : null })).filter((x) => x.content);
-    if (!turns.length) { await env.CACHE.put(`none:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
+    if (!turns.length) { await env.CACHE.put(`none2:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
     await env.CACHE.put(`tr:${t}:${q}`, JSON.stringify({ symbol: d.symbol || t, quarter: d.quarter || q, requested: q,
       source: "Alpha Vantage EARNINGS_CALL_TRANSCRIPT", fetched: new Date().toISOString(), turns }));
     await env.CACHE.delete(`err:call:${t}:${q}`);
@@ -262,21 +265,23 @@ async function ready(env, ctx) {
 async function call(req, url, env, ctx) {
   const t = tickerParam(url);
   const q = (url.searchParams.get("q") || "").toUpperCase();
-  const alt = (url.searchParams.get("cq") || "").toUpperCase();   // calendar-quarter fallback the browser computed
-  if (!QUARTER.test(q) || (alt && !QUARTER.test(alt))) throw httpErr(400, "Quarter must look like 2025Q3.");
+  // other labels the same quarter may be filed under (start-year fiscal naming, calendar quarter), computed by the browser
+  const alts = (url.searchParams.get("cq") || "").toUpperCase().split(",").filter(Boolean).slice(0, 3);
+  if (!QUARTER.test(q) || alts.some((a) => !QUARTER.test(a))) throw httpErr(400, "Quarter must look like 2025Q3.");
+  const alt = alts.filter((a) => a !== q).join(",");
   const wantSummary = url.searchParams.get("summary") !== "0";
   if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
 
   let tr = await env.CACHE.get(`tr:${t}:${q}`, "json");
   if (!tr && url.searchParams.get("cached") === "1") return { status: "not_cached", ticker: t, quarter: q };   // never spends quota
   if (!tr) {
-    if (await env.CACHE.get(`none:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
+    if (await env.CACHE.get(`none2:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
     await failure(env, `call:${t}:${q}`);
     if (await env.CACHE.get(`job:transcript:${t}:${q}`)) return { status: "queued", ticker: t, quarter: q };
     const ip = req.headers.get("CF-Connecting-IP") || "x";
     if (!(await bump(env, `ip:${ip}:${new Date().toISOString().slice(0, 13)}`, PER_IP_HOURLY, 7200)))
       throw httpErr(429, "You've opened a lot of new calls this hour. Try again in a bit; analyzed calls still open.", "ip_limit");
-    return { ...(await dispatch(env, { kind: "transcript", ticker: t, q, cq: alt && alt !== q ? alt : "" })), ticker: t, quarter: q };
+    return { ...(await dispatch(env, { kind: "transcript", ticker: t, q, cq: alt })), ticker: t, quarter: q };
   }
 
   let summary = await env.CACHE.get(`sum:${t}:${q}`, "json");
@@ -306,10 +311,18 @@ async function summarize(env, t, q, tr) {
   };
   let last = null;
   for (const model of geminiModels(env)) {
-    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    let r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY }, body: JSON.stringify(body),
     });
-    if (r.status === 429 || r.status === 404 || r.status >= 500) { last = `${model}: ${r.status}`; continue; }   // quota / retired model -> next one
+    if (r.status === 429 || r.status >= 500) {                     // busy or out of quota: one retry, then the next model
+      await new Promise((ok) => setTimeout(ok, 6000));
+      const again = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY }, body: JSON.stringify(body),
+      });
+      if (!again.ok) { last = `${model}: ${again.status}`; continue; }
+      r = again;
+    }
+    if (r.status === 404) { last = `${model}: 404`; continue; }       // retired model name
     if (!r.ok) throw httpErr(502, `Gemini answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
     const d = await r.json();
     const raw = d?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";

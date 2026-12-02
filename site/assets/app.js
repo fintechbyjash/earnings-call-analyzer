@@ -70,7 +70,7 @@ async function callList(co) {
   return (e.quarterlyEarnings || []).filter((r) => r.reportedDate && r.reportedDate <= todayIso && r.fiscalDateEnding)
     .slice(0, 12).map((r) => {
       const f = C.fiscalQuarter(r.fiscalDateEnding, co.fye);
-      return { ...f, periodEnd: r.fiscalDateEnding, reportedDate: r.reportedDate, reportTime: r.reportTime, cq: C.calendarQuarter(r.fiscalDateEnding) };
+      return { ...f, periodEnd: r.fiscalDateEnding, reportedDate: r.reportedDate, reportTime: r.reportTime, cq: C.quarterKeys(r.fiscalDateEnding, co.fye).slice(1).join(",") };
     });
 }
 
@@ -265,9 +265,11 @@ async function callTab(pane, co, calls, qKey) {
   }
   const turns = d.transcript.turns;
   const v = d.summary ? C.verifySummary(d.summary.data, turns) : null;
-  body.innerHTML = `<div id="snapv">${v ? snapshotHtml(co, c, v, d.summary, turns) : `<div class="callout warn-c">${esc(d.summaryError?.message || "The snapshot isn't available.")} The full transcript is ready.</div>`}</div>
+  if (!d.summary) memo.delete(`call:${co.ticker}:${c.key}`);     // let "Try again" ask the API again
+  body.innerHTML = `<div id="snapv">${v ? snapshotHtml(co, c, v, d.summary, turns) : `<div class="callout warn-c">The snapshot couldn't be written just now${d.summaryError?.code === "gem_quota" ? " (today's free AI quota is used up)" : " (the free AI service was busy)"}. The full transcript is ready below.
+      <button class="btn sm primary" id="retry" style="margin-left:8px">Try again</button></div>`}</div>
     <div id="txv" hidden>${transcriptHtml(d.transcript, c)}</div>`;
-  if (!v) showView("tx");
+  if (!v) { showView("tx"); const r = q$("#retry"); if (r) r.addEventListener("click", () => companyPage(co.ticker, "call", c.key)); q$("#snapv").hidden = false; }
 
   body.addEventListener("click", (e) => {
     const b = e.target.closest(".src-btn");
@@ -480,7 +482,8 @@ async function guidanceTab(pane, co, calls) {
       if (d && d.status === "ok" && d.summary) {
         done.push(c);
         const v = C.verifySummary(d.summary.data, d.transcript.turns);
-        for (const g of v.guidance) items.push(C.gradeGuidance(g, c, sec, e.quarterlyEarnings, co.fye));
+        const shift = C.fyShiftFor(c, d.transcript.quarter);
+        for (const g of v.guidance) items.push(C.gradeGuidance(g, c, sec, e.quarterlyEarnings, co.fye, shift));
       } else if (!d || d.status !== "unavailable") todo.push(c);
     });
     const shown = items.filter((x) => x.status !== "skip");
