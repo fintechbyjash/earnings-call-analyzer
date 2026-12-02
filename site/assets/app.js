@@ -486,7 +486,7 @@ async function keyNumbers(co, c) {
       ${cell("Adjusted EPS", usd(row.epsActual), row.epsEst != null ? `vs ${usd(row.epsEst)} consensus${row.result ? ` · <span class="res ${row.result.split(" ")[0]}">${row.result}</span>` : ""}` : "")}
       ${cell("GAAP diluted EPS", row.epsGaap ? usd(row.epsGaap.val) : "—", row.epsGaap ? "10-Q / 10-K" : "")}
       ${cell("Stock, 1 day", row.move ? `<span class="${cls(row.move.r1)}">${pct(row.move.r1)}</span>` : "—", row.move?.x1 != null ? `${pct(row.move.x1)} vs S&amp;P 500 · ${esc(row.move.timing)}` : "")}
-    </div><div class="note" style="margin-top:6px">From SEC filings, Alpha Vantage and Yahoo Finance, not the call. <a href="#/c/${co.ticker}/reaction">Every quarter →</a></div>`;
+    </div><div class="note" style="margin-top:6px">From SEC filings, Alpha Vantage and Yahoo Finance. Growth compares with the prior year as restated in the same filing. <a href="#/c/${co.ticker}/reaction">Every quarter →</a></div>`;
 }
 
 const d_kind = (turns) => (turns[0]?.speaker === "Press release" ? "release" : "call");
@@ -543,7 +543,7 @@ async function reactionTab(pane, co, calls) {
           <th class="r">Revenue</th><th class="r">YoY</th><th class="r">GAAP EPS</th><th class="r">1-day</th><th class="r">vs S&amp;P</th><th class="r">3-day</th></tr></thead>
         <tbody>${h.map((r) => rowHtml(r, co, calls, sel)).join("")}</tbody></table></div></section>
     <div class="srcs">
-      <b>How each number is measured.</b> EPS estimate and actual: Alpha Vantage (adjusted EPS, the same basis as the consensus it is compared with). Revenue and GAAP diluted EPS: SEC EDGAR XBRL from the company's 10-Q / 10-K, as first reported; a Q4 marked * is the fiscal year minus Q1–Q3 from the 10-K. Price moves use dividend- and split-adjusted closes (Yahoo Finance): a report before the open is measured from the prior close to that day's close; a report after the close from that day's close to the next session's close; † means the release time wasn't published, so after the close is assumed. vs S&amp;P = the stock's move minus SPY's over the same sessions. 3-day = close of the third session after the report vs the same base. Hover a move to see the exact closing dates used. Click a quarter to open its call.
+      <b>How each number is measured.</b> EPS estimate and actual: Alpha Vantage (adjusted EPS, the same basis as the consensus it is compared with). Revenue and GAAP diluted EPS: SEC EDGAR XBRL from the company's 10-Q / 10-K (20-F for foreign filers, in their own currency), as first reported; YoY compares with the prior-year figure shown in the same filing, so divestitures and restatements don't distort it; a Q4 marked * is the fiscal year minus Q1–Q3 from the 10-K. Price moves use dividend- and split-adjusted closes (Yahoo Finance): a report before the open is measured from the prior close to that day's close; a report after the close from that day's close to the next session's close; † means the release time wasn't published, so after the close is assumed. vs S&amp;P = the stock's move minus SPY's over the same sessions. 3-day = close of the third session after the report vs the same base. Hover a move to see the exact closing dates used. Click a quarter to open its call.
     </div>`;
   bindChartTips(pane, chartRows);
 }

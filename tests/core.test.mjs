@@ -168,4 +168,18 @@ t("earnings reports from SEC 8-K Item 2.02 filings", () => {
   assert.equal(tw.fy.length, 1); assert.equal(tw.fy[0].cur, "TWD");
 });
 
+t("year-over-year uses the restated prior year from the same filing", () => {
+  const c = { taxonomy: "us-gaap", tag: "Revenues", units: { USD: [
+    { start: "2025-07-01", end: "2025-09-30", val: 7.5e6, form: "10-Q", filed: "2025-11-05", accn: "old" },        // as first reported (incl. sold unit)
+    { start: "2026-07-01", end: "2026-09-30", val: 1.6e6, form: "10-Q", filed: "2026-11-05", accn: "new" },
+    { start: "2025-07-01", end: "2025-09-30", val: 1.9e6, form: "10-Q", filed: "2026-11-05", accn: "new" },        // restated comparative
+  ] } };
+  const sr = C.secSeries(c);
+  const cur = sr.q.find((x) => x.end === "2026-09-30");
+  assert.equal(C.priorYear(sr, cur).val, 1.9e6);
+  const h = C.history([{ fiscalDateEnding: "2026-09-30", reportedDate: "2026-11-05", reportedEPS: null, estimatedEPS: null }], [], [], { revenue: sr }, "1231");
+  assert.ok(Math.abs(h[0].revenueYoY - (1.6 / 1.9 - 1)) < 1e-9);
+  assert.equal(sr.q.find((x) => x.end === "2025-09-30").val, 7.5e6);     // the table still shows what was first reported for that quarter
+});
+
 console.log(`\n${n} test groups passed`);

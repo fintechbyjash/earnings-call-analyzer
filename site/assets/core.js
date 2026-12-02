@@ -254,13 +254,14 @@ export function secSeries(concept, unit = "USD") {
   const tag = concept ? `${concept.taxonomy}:${concept.tag}` : "";
   const cur = unit.split("/")[0];
   const facts = concept?.units?.[unit] || [];
-  const byKey = new Map();
+  const byKey = new Map(), all = [];
   for (const f of facts) {
     if (!f.start || !f.end || !/^(10-[QK]|20-F|40-F)/.test(f.form || "")) continue;
     const dur = daysBetween(f.start, f.end);
     const type = dur >= 80 && dur <= 100 ? "Q" : dur >= 350 && dur <= 380 ? "FY" : null;
     if (!type) continue;
     const key = `${type}|${f.start}|${f.end}`;
+    all.push({ type, start: f.start, end: f.end, val: f.val, accn: f.accn, filed: f.filed, cur });
     const prev = byKey.get(key);
     if (!prev || f.filed < prev.filed) byKey.set(key, { type, start: f.start, end: f.end, val: f.val, accn: f.accn, form: f.form, filed: f.filed, tag, cur });
   }
@@ -276,7 +277,17 @@ export function secSeries(concept, unit = "USD") {
     }
   }
   const sort = (arr) => arr.sort((x, y) => (x.end < y.end ? -1 : 1));
-  return { q: sort(q), fy: sort(fy) };
+  return { q: sort(q), fy: sort(fy), all };
+}
+
+// The prior-year figure as the company shows it next to v in the same filing (restated for divestitures,
+// discontinued operations or accounting changes), falling back to the first-reported figure.
+export function priorYear(series, v) {
+  if (!series || !v) return null;
+  const want = iso(new Date(toDate(v.end).getTime() - 364 * DAY));
+  const sameFiling = (series.all || []).find((f) => f.accn === v.accn && f.type === (v.type || "Q") && Math.abs(daysBetween(f.end, want)) <= 12);
+  if (sameFiling) return { ...sameFiling, restated: true };
+  return near(v.type === "FY" ? series.fy : series.q, want, 12);
 }
 
 // Several candidate tags (companies switch revenue tags over the years): the most recently used tag wins
@@ -289,7 +300,7 @@ export function mergeSeries(list) {
     for (const s of ranked) for (const v of s[kind]) if (!out.some((o) => Math.abs(daysBetween(o.end, v.end)) <= 5)) out.push(v);
     return out.sort((x, y) => (x.end < y.end ? -1 : 1));
   };
-  return { q: pick("q"), fy: pick("fy") };
+  return { q: pick("q"), fy: pick("fy"), all: ranked.flatMap((s) => s.all || []) };
 }
 const lastEnd = (s) => [...s.q, ...s.fy].reduce((m, v) => (v.end > m ? v.end : m), "");
 
@@ -356,7 +367,7 @@ export function history(rows, px, spy, sec, fye) {
     const fq = fiscalQuarter(r.fiscalDateEnding, fye);
     const n = (x) => (x == null || x === "None" || x === "" || !isFinite(+x) ? null : +x);
     const rev = sec?.revenue ? near(sec.revenue.q, r.fiscalDateEnding) : null;
-    const revPY = rev ? near(sec.revenue.q, iso(new Date(toDate(rev.end).getTime() - 364 * DAY)), 12) : null;
+    const revPY = rev && !rev.derived ? priorYear(sec.revenue, rev) : rev ? near(sec.revenue.q, iso(new Date(toDate(rev.end).getTime() - 364 * DAY)), 12) : null;
     const eps = sec?.epsDil ? near(sec.epsDil.q, r.fiscalDateEnding) : null;
     const actual = n(r.reportedEPS), est = n(r.estimatedEPS);
     const surprise = actual != null && est != null ? actual - est : null;
@@ -426,8 +437,8 @@ export function gradeGuidance(g0, call, actuals, earnings, fye, fyShift = 0) {
   const k = g.metric_key, gaapOnly = g.basis === "non_gaap";
   if (k === "revenue" && unit === "usd_millions") { const v = byKey(actuals.revenue); if (v) { actual = v.val / 1e6; src = [v]; if (v.derived) note = "Q4 = fiscal year minus Q1-Q3 (10-K)."; } }
   else if (k === "revenue_growth" && unit === "percent") {
-    const v = byKey(actuals.revenue), p = prior(actuals.revenue);
-    if (v && p && p.val) { actual = (v.val / p.val - 1) * 100; src = [v, p]; note = "Reported growth vs the same period a year earlier (SEC filings)."; }
+    const v = byKey(actuals.revenue), p = v ? priorYear(actuals.revenue, { ...v, type: isQ ? "Q" : "FY" }) || prior(actuals.revenue) : null;
+    if (v && p && p.val) { actual = (v.val / p.val - 1) * 100; src = [v, p]; note = "Reported growth vs the same period a year earlier, as shown in the same SEC filing."; }
   } else if (k === "eps_gaap" || (k === "eps_adjusted" && g.basis === "gaap")) {
     const v = byKey(actuals.epsDil); if (v) { actual = v.val; src = [v]; }
   } else if (k === "eps_adjusted") {
