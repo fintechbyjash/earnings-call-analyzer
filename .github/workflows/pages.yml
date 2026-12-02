@@ -11,12 +11,11 @@ permissions:
   pages: write
   id-token: write
 
-concurrency: { group: pages, cancel-in-progress: true }
+concurrency: { group: pages, cancel-in-progress: false }
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-24.04
-    environment: { name: github-pages, url: "${{ steps.dep.outputs.page_url }}" }
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -26,5 +25,10 @@ jobs:
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with: { path: site }
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: { name: github-pages, url: "${{ steps.dep.outputs.page_url }}" }
+    steps:
       - id: dep
         uses: actions/deploy-pages@v4
