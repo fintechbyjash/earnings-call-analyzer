@@ -22,6 +22,8 @@ jobs:
         with: { node-version: 22 }
       - name: Tests (calculations, quote checks, fiscal calendars)
         run: node tests/core.test.mjs
+      - name: Syntax-check the page scripts as ES modules (a broken script would leave the site on "Loading...")
+        run: for f in site/assets/*.js; do cp "$f" /tmp/check.mjs && node --check /tmp/check.mjs || { echo "::error file=$f::syntax error"; exit 1; }; done
       - name: Stamp this release on every asset URL (so no browser keeps an old copy)
         run: |
           V="${GITHUB_SHA::8}"
