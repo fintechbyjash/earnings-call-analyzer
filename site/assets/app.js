@@ -19,7 +19,7 @@ const live = (msg) => { const el = document.getElementById("sr-live"); if (el) e
 async function api(path) {
   await apiReady;
   let r;
-  try { r = await fetch(API + path); }
+  try { r = await fetch(API + path, path.startsWith("/api/earnings") || path.startsWith("/api/call") ? { cache: "no-store" } : {}); }
   catch (_) { throw Object.assign(new Error("Can't reach the data service. Check your connection and try again."), { code: "network" }); }
   const ct = r.headers.get("Content-Type") || "";
   const body = ct.includes("json") ? await r.json().catch(() => ({})) : await r.text();
@@ -223,7 +223,7 @@ function home() {
 // ----------------------------------------------------------------- company shell
 // Company lookup with visible steps; everything is memoized, so the company page opens instantly afterwards.
 const CO_STEPS = [["Finding the company in SEC's list", 2], ["Reading its SEC filings for the fiscal calendar", 2],
-  ["Loading earnings history (a company's first visit fetches it from Alpha Vantage, about 30 seconds)", 4]];
+  ["Loading earnings history (a company's first visit fetches it from Alpha Vantage, about 30 seconds)", 25]];
 async function loadCompany(t, prog) {
   prog.at(0);
   await tickers();

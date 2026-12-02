@@ -56,7 +56,7 @@ export default {
         return await passthrough(ctx, `https://data.sec.gov/api/xbrl/companyconcept/CIK${cik}/${tag}.json`, secHeaders(env), 12 * 3600, cors);
       }
       if (p === "/api/prices") return await prices(url, ctx, cors);
-      if (p === "/api/earnings") return json(await earnings(url, env), 200, cors, 600);
+      if (p === "/api/earnings") { const d = await earnings(url, env); return json(d, 200, cors, d.status === "queued" ? 0 : 600); }   // never cache "still fetching"
       if (p === "/api/ready") return json(await ready(env, ctx), 200, cors, 300);
       if (p === "/api/call") return json(await call(req, url, env, ctx), 200, cors);
       return json({ error: "not found" }, 404, cors);
