@@ -51,7 +51,7 @@ Each transcript and its snapshot is fetched and written **once**, then stored in
 
 ## Free-tier limits
 
-- **Alpha Vantage:** 25 requests a day. Opening a new company uses 1 (cached for 12 hours), and each new call uses 1. Anything already analyzed always opens.
+- **Alpha Vantage:** 25 requests a day. Opening a new company uses 1 (cached for 12 hours), and each new call transcript uses 1–3. When they run out, the site keeps working from SEC: report dates from 8-K filings and the earnings press release instead of the transcript (no consensus EPS). Anything already analyzed always opens. Alpha Vantage offers free unlimited access to verified educational/open-source projects.
 - **Gemini:** the site tries `gemini-flash-latest` first and falls back to `gemini-flash-lite-latest` when the free quota runs out. Set `GEMINI_MODELS` in `worker/wrangler.toml` to change the order.
 
 For educational purposes only — not investment advice.

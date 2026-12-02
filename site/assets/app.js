@@ -649,9 +649,9 @@ async function guidanceTab(pane, co, calls) {
     const graded = shown.filter((x) => ["above", "within", "met", "below"].includes(x.status));
     const cnt = (k) => graded.filter((x) => (Array.isArray(k) ? k.includes(x.status) : x.status === k)).length;
     pane.innerHTML = `
-      ${todo.length ? `<div class="callout">${done.length ? `${done.length} of the last ${recent.length} calls are analyzed.` : "None of this company's recent calls have been analyzed yet."}
-        <button class="btn sm primary" id="more" style="margin-left:8px">Analyze ${Math.min(4, todo.length)} more call${Math.min(4, todo.length) === 1 ? "" : "s"}</button>
-        <span class="note" style="margin-left:6px">Uses ${Math.min(4, todo.length)} of the site's 25 free transcript requests today; takes about a minute each.</span><div id="moreprog" class="note"></div></div>` : ""}
+      ${todo.length ? `<div class="callout">${done.length ? `${done.length} of the last ${recent.length} earnings reports are analyzed.` : "None of this company's recent earnings reports have been analyzed yet."}
+        <button class="btn sm primary" id="more" style="margin-left:8px">Analyze ${Math.min(4, todo.length)} more report${Math.min(4, todo.length) === 1 ? "" : "s"}</button>
+        <span class="note" style="margin-left:6px">About a minute each. Call transcripts use the site's free daily Alpha Vantage requests; SEC press releases are free.</span><div id="moreprog" class="note"></div></div>` : ""}
       <div class="tiles">
         <div class="tile"><div class="k">Targets graded</div><div class="v">${graded.length}</div><div class="note">${shown.length - graded.length} pending or not gradable</div></div>
         <div class="tile"><div class="k">Above the high end</div><div class="v up">${cnt("above")}</div><div class="note">${graded.length ? `${Math.round((cnt("above") / graded.length) * 100)}% of graded` : "—"}</div></div>
