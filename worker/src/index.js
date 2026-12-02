@@ -359,14 +359,17 @@ async function summarize(env, t, q, tr) {
   });
   for (const model of geminiModels(env)) {
     if (await env.CACHE.get(`gemdown:${model}`)) { last = `${model}: out of free quota`; continue; }   // don't waste a round trip
-    // no hidden "thinking" before the answer: the task is extraction, and thinking made the free models take minutes
-    const noThink = !(await env.CACHE.get(`gemthink:${model}`));
-    let r = await call(model, noThink ? { thinkingConfig: { thinkingBudget: 0 } } : {});
-    if (r.status === 400 && noThink && /thinking/i.test(await r.clone().text())) {
-      await env.CACHE.put(`gemthink:${model}`, "1", { expirationTtl: 30 * 86400 });
-      r = await call(model, {});
+    // as little hidden "thinking" as the model allows: the task is extraction, and full thinking made free models take minutes.
+    // Models differ in which setting they accept, so try them in order and remember the first one that isn't rejected.
+    const CFGS = { budget0: { thinkingConfig: { thinkingBudget: 0 } }, low: { thinkingConfig: { thinkingLevel: "low" } }, none: {} };
+    const known = await env.CACHE.get(`gemcfg:${model}`);
+    let r = null, used = null;
+    for (const name of known ? [known] : ["budget0", "low", "none"]) {
+      r = await call(model, CFGS[name]); used = name;
+      if (r.status !== 400) break;
     }
-    if (r.status >= 500) { await new Promise((ok) => setTimeout(ok, 3000)); r = await call(model, noThink ? { thinkingConfig: { thinkingBudget: 0 } } : {}); }
+    if (r.ok && used !== known) await env.CACHE.put(`gemcfg:${model}`, used, { expirationTtl: 7 * 86400 });
+    if (r.status >= 500) { await new Promise((ok) => setTimeout(ok, 3000)); r = await call(model, CFGS[used]); }
     if (r.status === 429) { await env.CACHE.put(`gemdown:${model}`, "1", { expirationTtl: 3 * 3600 }); last = `${model}: 429`; continue; }
     if (r.status === 404 || r.status >= 500) { last = `${model}: ${r.status}`; continue; }
     if (!r.ok) throw httpErr(502, `Gemini answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
