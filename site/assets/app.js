@@ -36,7 +36,7 @@ async function poll(path, onWait) {
     if (d?.status !== "queued") return d;
     if (Date.now() - t0 > 180e3) throw new Error("Alpha Vantage is taking longer than usual. Refresh the page in a minute.");
     onWait?.(Math.round((Date.now() - t0) / 1000));
-    await wait(4000);
+    await wait(2500);
   }
 }
 let waitNote = null;   // set by a page to show "fetching…" progress

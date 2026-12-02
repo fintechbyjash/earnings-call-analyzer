@@ -12,3 +12,12 @@ GEMINI_MODELS = "gemini-flash-latest,gemini-flash-lite-latest"
 # Secrets (set by .github/workflows/deploy-worker.yml from repo secrets): GEMINI_API_KEY, GH_TOKEN (from GH_DISPATCH_TOKEN)
 # ALPHAVANTAGE_API_KEY stays a repo secret only: Alpha Vantage is called from .github/workflows/fetch.yml.
 # KV namespace binding CACHE is appended by the deploy workflow.
+
+# Strongly consistent store for results a visitor is waiting on (KV alone caches "not found" for up to a minute).
+[[durable_objects.bindings]]
+name = "JOBS"
+class_name = "Jobs"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Jobs"]

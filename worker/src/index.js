@@ -134,6 +134,49 @@ async function health(env) {
            alphavantage_used_today: av, alphavantage_daily_limit: AV_DAILY, models: geminiModels(env) };
 }
 
+
+// ------------------------------------------------------------------ storage
+// Workers KV caches "not found" for up to a minute per data center, so a visitor polling for a result the GitHub
+// runner just stored kept seeing "still fetching". Results and job flags therefore also go to a Durable Object,
+// which is strongly consistent; KV stays as the long-term copy (and backs /api/ready's listing).
+const LIVE_ONLY = /^(job|err|none2):/;            // short-lived flags: the Durable Object alone is the truth
+const stub = (env) => (env.JOBS ? env.JOBS.get(env.JOBS.idFromName("v1")) : null);
+async function kget(env, key, type) {
+  const st = stub(env);
+  if (st) {
+    const r = await st.fetch(`https://jobs/?k=${encodeURIComponent(key)}`);
+    if (r.status === 200) { const v = await r.text(); return type === "json" ? JSON.parse(v) : v; }
+    if (LIVE_ONLY.test(key)) return null;
+  }
+  return env.CACHE.get(key, type);
+}
+async function kput(env, key, val, opts = {}) {
+  const st = stub(env);
+  if (st) await st.fetch(`https://jobs/?k=${encodeURIComponent(key)}&ttl=${opts.expirationTtl || 0}`, { method: "PUT", body: val });
+  if (!(st && LIVE_ONLY.test(key))) await env.CACHE.put(key, val, opts);
+}
+async function kdel(env, key) {
+  const st = stub(env);
+  if (st) await st.fetch(`https://jobs/?k=${encodeURIComponent(key)}`, { method: "DELETE" });
+  if (!(st && LIVE_ONLY.test(key))) await env.CACHE.delete(key);
+}
+
+export class Jobs {
+  constructor(state) { this.s = state.storage; }
+  async fetch(req) {
+    const u = new URL(req.url), k = u.searchParams.get("k");
+    if (req.method === "PUT") {
+      const ttl = Number(u.searchParams.get("ttl")) || 0;
+      await this.s.put(k, { v: await req.text(), exp: ttl ? Date.now() + ttl * 1000 : 0 });
+      return new Response("ok");
+    }
+    if (req.method === "DELETE") { await this.s.delete(k); return new Response("ok"); }
+    const e = await this.s.get(k);
+    if (!e || (e.exp && e.exp < Date.now())) { if (e) await this.s.delete(k); return new Response("", { status: 404 }); }
+    return new Response(e.v);
+  }
+}
+
 // ------------------------------------------------------------------ prices
 async function prices(url, ctx, cors) {
   const t = tickerParam(url);
@@ -166,7 +209,7 @@ async function dispatch(env, inputs) {
   if (!env.GH_TOKEN) throw httpErr(503, "The fetch job isn't connected yet (repo secret GH_DISPATCH_TOKEN).", "no_dispatch");
   if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
   const jobKey = `job:${inputs.kind}:${inputs.ticker}:${inputs.q || ""}`;
-  if (await env.CACHE.get(jobKey)) return { status: "queued" };
+  if (await kget(env, jobKey)) return { status: "queued" };
   const cost = 1 + (inputs.cq ? inputs.cq.split(",").length : 0);   // worst case: every label is tried
   let okQuota = true;
   for (let i = 0; i < cost && okQuota; i++) okQuota = await bump(env, `avc:${today()}`, AV_DAILY);
@@ -178,18 +221,18 @@ async function dispatch(env, inputs) {
     body: JSON.stringify({ ref: "main", inputs }),
   });
   if (r.status !== 204) throw httpErr(502, `Couldn't start the fetch job (GitHub answered ${r.status}).`, "dispatch_failed");
-  await env.CACHE.put(jobKey, new Date().toISOString(), { expirationTtl: 180 });
+  await kput(env, jobKey, new Date().toISOString(), { expirationTtl: 180 });
   return { status: "queued" };
 }
 
 async function failure(env, key) {
-  const e = await env.CACHE?.get(`err:${key}`, "json");
+  const e = env.CACHE ? await kget(env, `err:${key}`, "json") : null;
   if (e) throw httpErr(e.code === "av_quota" ? 429 : 502, e.message, e.code);
 }
 
 async function earnings(url, env) {
   const t = tickerParam(url);
-  const hit = env.CACHE && (await env.CACHE.get(`earn:${t}`, "json"));
+  const hit = env.CACHE && (await kget(env, `earn:${t}`, "json"));
   if (hit && Date.now() - hit.at < 12 * 3600e3) return hit.data;
   await failure(env, `earnings:${t}`);
   try { return await dispatch(env, { kind: "earnings", ticker: t, q: "", cq: "" }); }
@@ -203,26 +246,26 @@ async function store(req, env) {
   const t = String(b.ticker || "").toUpperCase();
   if (!TICKER.test(t)) throw httpErr(400, "Bad ticker.");
   if (b.kind === "earnings") {
-    await env.CACHE.delete(`job:earnings:${t}:`);
-    if (b.error) { await env.CACHE.put(`err:earnings:${t}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
+    await kdel(env, `job:earnings:${t}:`);
+    if (b.error) { await kput(env, `err:earnings:${t}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
     const d = b.data || {};
     const data = { symbol: d.symbol || t, quarterlyEarnings: (d.quarterlyEarnings || []).slice(0, 48), annualEarnings: (d.annualEarnings || []).slice(0, 12), fetched: new Date().toISOString() };
-    await env.CACHE.put(`earn:${t}`, JSON.stringify({ at: Date.now(), data }));
-    await env.CACHE.delete(`err:earnings:${t}`);
+    await kput(env, `earn:${t}`, JSON.stringify({ at: Date.now(), data }));
+    await kdel(env, `err:earnings:${t}`);
     return { ok: true, quarters: data.quarterlyEarnings.length };
   }
   if (b.kind === "transcript") {
     const q = String(b.q || "").toUpperCase();
     if (!QUARTER.test(q)) throw httpErr(400, "Bad quarter.");
-    await env.CACHE.delete(`job:transcript:${t}:${q}`);
-    if (b.error) { await env.CACHE.put(`err:call:${t}:${q}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
+    await kdel(env, `job:transcript:${t}:${q}`);
+    if (b.error) { await kput(env, `err:call:${t}:${q}`, JSON.stringify(b.error), { expirationTtl: 600 }); return { ok: true }; }
     const d = b.data || {};
     const turns = (d.transcript || []).map((x) => ({ speaker: String(x.speaker || "").trim(), title: String(x.title || "").trim(), content: String(x.content || "").trim(),
                                                     sentiment: x.sentiment != null ? Number(x.sentiment) : null })).filter((x) => x.content);
-    if (!turns.length) { await env.CACHE.put(`none2:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
-    await env.CACHE.put(`tr:${t}:${q}`, JSON.stringify({ symbol: d.symbol || t, quarter: d.quarter || q, requested: q,
+    if (!turns.length) { await kput(env, `none2:${t}:${q}`, "1", { expirationTtl: 3 * 86400 }); return { ok: true, turns: 0 }; }
+    await kput(env, `tr:${t}:${q}`, JSON.stringify({ symbol: d.symbol || t, quarter: d.quarter || q, requested: q,
       source: "Alpha Vantage EARNINGS_CALL_TRANSCRIPT", fetched: new Date().toISOString(), turns }));
-    await env.CACHE.delete(`err:call:${t}:${q}`);
+    await kdel(env, `err:call:${t}:${q}`);
     return { ok: true, turns: turns.length };
   }
   throw httpErr(400, "Unknown kind.");
@@ -272,24 +315,24 @@ async function call(req, url, env, ctx) {
   const wantSummary = url.searchParams.get("summary") !== "0";
   if (!env.CACHE) throw httpErr(503, "Storage isn't set up yet (the deploy workflow creates it).", "no_kv");
 
-  let tr = await env.CACHE.get(`tr:${t}:${q}`, "json");
+  let tr = await kget(env, `tr:${t}:${q}`, "json");
   if (!tr && url.searchParams.get("cached") === "1") return { status: "not_cached", ticker: t, quarter: q };   // never spends quota
   if (!tr) {
-    if (await env.CACHE.get(`none2:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
+    if (await kget(env, `none2:${t}:${q}`)) return { status: "unavailable", ticker: t, quarter: q };
     await failure(env, `call:${t}:${q}`);
-    if (await env.CACHE.get(`job:transcript:${t}:${q}`)) return { status: "queued", ticker: t, quarter: q };
+    if (await kget(env, `job:transcript:${t}:${q}`)) return { status: "queued", ticker: t, quarter: q };
     const ip = req.headers.get("CF-Connecting-IP") || "x";
     if (!(await bump(env, `ip:${ip}:${new Date().toISOString().slice(0, 13)}`, PER_IP_HOURLY, 7200)))
       throw httpErr(429, "You've opened a lot of new calls this hour. Try again in a bit; analyzed calls still open.", "ip_limit");
     return { ...(await dispatch(env, { kind: "transcript", ticker: t, q, cq: alt })), ticker: t, quarter: q };
   }
 
-  let summary = await env.CACHE.get(`sum:${t}:${q}`, "json");
+  let summary = await kget(env, `sum:${t}:${q}`, "json");
   let summaryError = null;
   if (!summary && wantSummary && url.searchParams.get("cached") !== "1") {
     try {
       summary = await summarize(env, t, q, tr);
-      await env.CACHE.put(`sum:${t}:${q}`, JSON.stringify(summary));
+      await kput(env, `sum:${t}:${q}`, JSON.stringify(summary));
     } catch (e) { summaryError = { message: e.message, code: e.code || null }; }
   }
   return { status: "ok", ticker: t, quarter: q, transcript: tr, summary, summaryError };
@@ -310,19 +353,22 @@ async function summarize(env, t, q, tr) {
     generationConfig: { temperature: 0, responseMimeType: "application/json", responseSchema: SCHEMA, maxOutputTokens: 16384 },
   };
   let last = null;
+  const call = (model, cfg) => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
+    body: JSON.stringify({ ...body, generationConfig: { ...body.generationConfig, ...cfg } }),
+  });
   for (const model of geminiModels(env)) {
-    let r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-      method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY }, body: JSON.stringify(body),
-    });
-    if (r.status === 429 || r.status >= 500) {                     // busy or out of quota: one retry, then the next model
-      await new Promise((ok) => setTimeout(ok, 6000));
-      const again = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-        method: "POST", headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY }, body: JSON.stringify(body),
-      });
-      if (!again.ok) { last = `${model}: ${again.status}`; continue; }
-      r = again;
+    if (await env.CACHE.get(`gemdown:${model}`)) { last = `${model}: out of free quota`; continue; }   // don't waste a round trip
+    // no hidden "thinking" before the answer: the task is extraction, and thinking made the free models take minutes
+    const noThink = !(await env.CACHE.get(`gemthink:${model}`));
+    let r = await call(model, noThink ? { thinkingConfig: { thinkingBudget: 0 } } : {});
+    if (r.status === 400 && noThink && /thinking/i.test(await r.clone().text())) {
+      await env.CACHE.put(`gemthink:${model}`, "1", { expirationTtl: 30 * 86400 });
+      r = await call(model, {});
     }
-    if (r.status === 404) { last = `${model}: 404`; continue; }       // retired model name
+    if (r.status >= 500) { await new Promise((ok) => setTimeout(ok, 3000)); r = await call(model, noThink ? { thinkingConfig: { thinkingBudget: 0 } } : {}); }
+    if (r.status === 429) { await env.CACHE.put(`gemdown:${model}`, "1", { expirationTtl: 3 * 3600 }); last = `${model}: 429`; continue; }
+    if (r.status === 404 || r.status >= 500) { last = `${model}: ${r.status}`; continue; }
     if (!r.ok) throw httpErr(502, `Gemini answered ${r.status}: ${(await r.text()).slice(0, 300)}`);
     const d = await r.json();
     const raw = d?.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
