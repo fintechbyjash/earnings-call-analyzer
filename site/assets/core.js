@@ -1,0 +1,345 @@
+// Earnings Call Analyzer - all the calculations, in one place, with no network or DOM code.
+// Loaded by the site (app.js) and by the tests (tests/core.test.mjs), so what is tested is what runs.
+
+// ----------------------------------------------------------------- dates and fiscal periods
+const DAY = 86400e3;
+export const toDate = (s) => new Date(`${String(s).slice(0, 10)}T00:00:00Z`);
+export const iso = (d) => d.toISOString().slice(0, 10);
+export const daysBetween = (a, b) => Math.round((toDate(b) - toDate(a)) / DAY);
+
+// Company fiscal quarter for a period-end date, given the fiscal year end as SEC reports it ("0928" = late September).
+// 52/53-week years end a few days either side of the month end, so a date in the first week of a month counts as
+// the month before (Apple's quarter ending 2024-12-28 and a quarter ending 2025-01-03 are both "December").
+export function fiscalQuarter(periodEnd, fye = "1231") {
+  const d = toDate(periodEnd);
+  let y = d.getUTCFullYear(), m = d.getUTCMonth() + 1;
+  if (d.getUTCDate() <= 7) { m -= 1; if (m === 0) { m = 12; y -= 1; } }
+  const fyeMonth = Math.min(12, Math.max(1, Number(String(fye).padStart(4, "0").slice(0, 2)) || 12));
+  const k = (m - fyeMonth + 12) % 12;              // months after the fiscal year ended: 1-3 = Q1 ... 0 = Q4
+  const fq = k === 0 ? 4 : Math.ceil(k / 3);
+  const fy = k === 0 ? y : (m > fyeMonth ? y + 1 : y);
+  return { fy, fq, key: `${fy}Q${fq}`, label: `Q${fq} FY${fy}` };
+}
+
+export function calendarQuarter(periodEnd) {
+  const d = toDate(periodEnd);
+  let y = d.getUTCFullYear(), m = d.getUTCMonth() + 1;
+  if (d.getUTCDate() <= 7) { m -= 1; if (m === 0) { m = 12; y -= 1; } }
+  return `${y}Q${Math.ceil(m / 3)}`;
+}
+
+// ----------------------------------------------------------------- text matching
+export function norm(s) {
+  return String(s || "")
+    .toLowerCase()
+    .replace(/[‘’‚′`´]/g, "'").replace(/[“”„″]/g, '"')
+    .replace(/[‐-―−]/g, "-").replace(/ /g, " ").replace(/…/g, "...")
+    .replace(/(\d),(?=\d{3}\b)/g, "$1")             // 1,200 -> 1200
+    .replace(/[^a-z0-9%$.\s]/g, " ")
+    .replace(/\.(?!\d)/g, " ")                      // sentence dots go, decimal points stay
+    .replace(/\s+/g, " ").trim();
+}
+
+// Where in the transcript a quote appears. Exact match after normalizing punctuation/whitespace first;
+// otherwise at least 90% of its 5-word runs must appear, in a single turn (catches a dropped "uh" or a typo fix).
+export function findQuote(quote, turns, hint = -1) {
+  const q = norm(quote);
+  if (q.split(" ").length < 4) return { ok: false, why: "quote too short to check" };
+  const nt = turns._norm || (turns._norm = turns.map((t) => norm(t.content)));
+  const order = hint >= 0 && hint < nt.length ? [hint, ...nt.keys()] : [...nt.keys()];
+  for (const i of order) if (nt[i].includes(q)) return { ok: true, turn: i, exact: true };
+  const w = q.split(" "), n = 5;
+  if (w.length < n + 2) return { ok: false, why: "quote not found in the transcript" };
+  const grams = []; for (let i = 0; i + n <= w.length; i++) grams.push(w.slice(i, i + n).join(" "));
+  let best = { score: 0, turn: -1 };
+  for (const i of order) {
+    let hit = 0; for (const g of grams) if (nt[i].includes(g)) hit++;
+    const score = hit / grams.length;
+    if (score > best.score) best = { score, turn: i };
+    if (score === 1) break;
+  }
+  if (best.score >= 0.9) return { ok: true, turn: best.turn, exact: false };
+  return { ok: false, why: "quote not found in the transcript" };
+}
+
+// ----------------------------------------------------------------- numbers
+const SCALE = { trillion: 1e12, tn: 1e12, billion: 1e9, bn: 1e9, b: 1e9, million: 1e6, mn: 1e6, mm: 1e6, m: 1e6, thousand: 1e3, k: 1e3 };
+const NUM_RE = /((?:us\$|\$|€|£)\s?)?(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)\s*(%|percent(?:age points?)?|per cent|pp|ppts?|basis points?|bps|bp|trillion|billion|million|thousand|tn|bn|mn|mm|times\b|x\b|[bmk]\b)?/gi;
+
+// Every number in a piece of text, as {v, kind}. Years, quarter labels (Q3, FY25, 1H) and footnote-style
+// ordinals are skipped so "fiscal 2025" or "Q3" never count as a claim.
+export function numbers(text) {
+  const s = String(text || "").replace(/[‐-―−]/g, "-");
+  const out = [];
+  for (const m of s.matchAll(NUM_RE)) {
+    const [all, cur, raw, unitRaw] = m;
+    const i = m.index, end = i + all.trimEnd().length, before = s.slice(Math.max(0, i - 3), i), after = s.slice(end, end + 3);
+    if (/[a-z]$/i.test(before) && !cur) continue;                      // Q3, FY25, COVID-19, H1 ...
+    if (/^(st|nd|rd|th|h\b|q\b)/i.test(after) && !unitRaw) continue;  // 1st, 2nd, 3H
+    if (/^(-?[a-z])/i.test(after) && !unitRaw) continue;                // 10-K, 5G-like tokens
+    const v = Number(raw.replace(/,/g, ""));
+    if (!isFinite(v)) continue;
+    const unit = (unitRaw || "").toLowerCase();
+    if (!cur && !unit && Number.isInteger(v) && v >= 1990 && v <= 2100 && !raw.includes(",")) continue;  // a year
+    let kind = "num", val = v;
+    if (/^(%|percent|per cent)$/.test(unit)) kind = "pct";
+    else if (/^(percentage point|pp|ppt)/.test(unit)) kind = "pct";
+    else if (/^(basis point|bps|bp)/.test(unit)) { kind = "pct"; val = v / 100; }
+    else if (unit === "x" || unit === "times") kind = "x";
+    else if (SCALE[unit]) val = v * SCALE[unit];
+    out.push({ v: val, kind, raw: all.trim() });
+  }
+  return out;
+}
+
+const close = (a, b) => Math.abs(a - b) <= 1e-9 + 0.0005 * Math.max(Math.abs(a), Math.abs(b));
+
+export function numberIn(n, pool) { return pool.some((p) => p.kind === n.kind && close(p.v, n.v)); }
+
+// Numbers in `text` that are NOT said in `source`.
+export function unsupported(text, source) {
+  const pool = numbers(source);
+  return numbers(text).filter((n) => !numberIn(n, pool));
+}
+
+// ----------------------------------------------------------------- checking the AI summary
+// Returns the summary with only the lines that pass, plus a log of what was removed and why.
+export function verifySummary(data, turns) {
+  const removed = [];
+  let total = 0, kept = 0;
+  const check = (p, where) => {
+    total++;
+    const f = findQuote(p.quote, turns, Number.isInteger(p.turn) ? p.turn : -1);
+    if (!f.ok) { removed.push({ where, text: p.text, why: f.why }); return null; }
+    const bad = unsupported(p.text, p.quote);
+    if (bad.length) { removed.push({ where, text: p.text, why: `${bad.map((b) => b.raw).join(", ")} isn't in the quoted passage` }); return null; }
+    kept++;
+    return { ...p, turn: f.turn, exact: f.exact };
+  };
+  const sections = (data.sections || []).map((s) => ({ title: s.title, points: (s.points || []).map((p) => check(p, s.title)).filter(Boolean) }))
+    .filter((s) => s.points.length);
+  const names = norm(turns.map((t) => `${t.speaker} ${t.title} ${t.content.slice(0, 400)}`).join(" "));
+  const qa = (data.qa || []).map((x) => {
+    const c = check({ text: x.answer, quote: x.quote, turn: x.turn }, "Q&A");
+    if (!c) return null;
+    const qBad = unsupported(x.question, turns.map((t) => t.content).join(" "));
+    if (qBad.length) { kept--; removed.push({ where: "Q&A", text: x.question, why: `${qBad.map((b) => b.raw).join(", ")} isn't in the transcript` }); return null; }
+    const known = (s) => s && names.includes(norm(s)) ? s : "";
+    return { ...x, analyst: known(x.analyst), firm: known(x.firm), turn: c.turn };
+  }).filter(Boolean);
+  const guidance = (data.guidance || []).map((g) => {
+    total++;
+    const f = findQuote(g.quote, turns, Number.isInteger(g.turn) ? g.turn : -1);
+    if (!f.ok) { removed.push({ where: "Guidance", text: g.metric_label, why: f.why }); return null; }
+    const pool = numbers(g.quote);
+    const scale = g.unit === "usd_millions" ? 1e6 : 1;
+    const kind = g.unit === "percent" ? "pct" : "num";
+    for (const v of [g.low, g.high]) {
+      if (v == null) continue;
+      if (!numberIn({ v: v * scale, kind }, pool)) { removed.push({ where: "Guidance", text: g.metric_label, why: `${v} isn't in the quoted passage` }); return null; }
+    }
+    if (g.low == null && g.high == null) { removed.push({ where: "Guidance", text: g.metric_label, why: "no number given" }); return null; }
+    kept++;
+    return { ...g, turn: f.turn };
+  }).filter(Boolean);
+  const noNums = (s) => (s && !numbers(s).length ? s : "");
+  return { headline: noNums(data.headline), tone: data.tone ? { label: data.tone.label, reason: noNums(data.tone.reason) } : null,
+           sections, qa, guidance, stats: { total, kept, removed: removed.length }, removed };
+}
+
+// ----------------------------------------------------------------- prices
+// Yahoo chart JSON or {stooq: csv} -> [{d, c}] using the dividend- and split-adjusted close.
+export function parsePrices(j) {
+  if (j && j.stooq) {
+    return j.stooq.trim().split(/\r?\n/).slice(1).map((l) => l.split(",")).filter((r) => r.length >= 5 && isFinite(+r[4]))
+      .map((r) => ({ d: r[0], c: +r[4] }));
+  }
+  const r = j?.chart?.result?.[0];
+  if (!r) return [];
+  const off = r.meta?.gmtoffset || 0;
+  const adj = r.indicators?.adjclose?.[0]?.adjclose, cl = r.indicators?.quote?.[0]?.close;
+  const out = [];
+  (r.timestamp || []).forEach((ts, i) => {
+    const c = (adj && adj[i]) ?? (cl && cl[i]);
+    if (c != null && isFinite(c)) out.push({ d: iso(new Date((ts + off) * 1000)), c });
+  });
+  return out;
+}
+
+const firstAfter = (px, date) => { let lo = 0, hi = px.length; while (lo < hi) { const m = (lo + hi) >> 1; if (px[m].d > date) hi = m; else lo = m + 1; } return lo; };
+const firstOnOrAfter = (px, date) => { let lo = 0, hi = px.length; while (lo < hi) { const m = (lo + hi) >> 1; if (px[m].d >= date) hi = m; else lo = m + 1; } return lo; };
+
+// Price reaction to one report. Before the open: the report-day close vs the prior close.
+// After the close (or when the time isn't published): the next session's close vs the report-day close.
+export function reaction(px, reportedDate, reportTime, bench = null) {
+  if (!px.length || !reportedDate) return null;
+  const pre = /pre/i.test(reportTime || "");
+  const day0 = pre ? firstOnOrAfter(px, reportedDate) : firstAfter(px, reportedDate);
+  const base = day0 - 1;
+  if (base < 0 || day0 >= px.length) return null;
+  const out = { timing: pre ? "before open" : (/post/i.test(reportTime || "") ? "after close" : "time not published"), assumed: !/pre|post/i.test(reportTime || ""),
+                baseDate: px[base].d, day0Date: px[day0].d, r1: px[day0].c / px[base].c - 1, r3: null, day2Date: null };
+  if (day0 + 2 < px.length) { out.r3 = px[day0 + 2].c / px[base].c - 1; out.day2Date = px[day0 + 2].d; }
+  if (bench && bench.length) {
+    const ret = (a, b) => {
+      const ia = firstOnOrAfter(bench, a), ib = firstOnOrAfter(bench, b);
+      return bench[ia]?.d === a && bench[ib]?.d === b ? bench[ib].c / bench[ia].c - 1 : null;
+    };
+    const b1 = ret(out.baseDate, out.day0Date);
+    out.x1 = b1 == null ? null : out.r1 - b1;
+    const b3 = out.day2Date ? ret(out.baseDate, out.day2Date) : null;
+    out.x3 = b3 == null || out.r3 == null ? null : out.r3 - b3;
+  }
+  return out;
+}
+
+// ----------------------------------------------------------------- SEC XBRL
+// One concept JSON -> quarterly and annual values "as first reported" (earliest filing for each period).
+// Q4 is derived as the fiscal year minus the three reported quarters when the company doesn't file a Q4
+// figure, and flagged; per-share values are never derived that way (share counts differ by quarter).
+export function secSeries(concept, unit = "USD") {
+  const tag = concept ? `${concept.taxonomy}:${concept.tag}` : "";
+  const facts = concept?.units?.[unit] || [];
+  const byKey = new Map();
+  for (const f of facts) {
+    if (!f.start || !f.end || !/^10-[QK]/.test(f.form || "")) continue;
+    const dur = daysBetween(f.start, f.end);
+    const type = dur >= 80 && dur <= 100 ? "Q" : dur >= 350 && dur <= 380 ? "FY" : null;
+    if (!type) continue;
+    const key = `${type}|${f.start}|${f.end}`;
+    const prev = byKey.get(key);
+    if (!prev || f.filed < prev.filed) byKey.set(key, { type, start: f.start, end: f.end, val: f.val, accn: f.accn, form: f.form, filed: f.filed, tag });
+  }
+  const q = [], fy = [];
+  for (const v of byKey.values()) (v.type === "Q" ? q : fy).push(v);
+  if (unit === "USD") {
+    for (const a of fy) {
+      if (q.some((x) => Math.abs(daysBetween(x.end, a.end)) <= 5)) continue;
+      const inside = q.filter((x) => daysBetween(a.start, x.start) >= -5 && daysBetween(x.end, a.end) > 20).sort((x, y) => (x.end < y.end ? -1 : 1));
+      if (inside.length !== 3) continue;
+      const start = iso(new Date(toDate(inside[2].end).getTime() + DAY));
+      q.push({ type: "Q", start, end: a.end, val: a.val - inside.reduce((s, x) => s + x.val, 0), accn: a.accn, form: a.form, filed: a.filed, tag, derived: true });
+    }
+  }
+  const sort = (arr) => arr.sort((x, y) => (x.end < y.end ? -1 : 1));
+  return { q: sort(q), fy: sort(fy) };
+}
+
+// Several candidate tags (companies switch revenue tags over the years): the most recently used tag wins
+// for every period it covers; older periods fall back to the other tags.
+export function mergeSeries(list) {
+  const ranked = list.filter(Boolean).filter((s) => s.q.length || s.fy.length)
+    .sort((a, b) => (lastEnd(b) > lastEnd(a) ? 1 : -1));
+  const pick = (kind) => {
+    const out = [];
+    for (const s of ranked) for (const v of s[kind]) if (!out.some((o) => Math.abs(daysBetween(o.end, v.end)) <= 5)) out.push(v);
+    return out.sort((x, y) => (x.end < y.end ? -1 : 1));
+  };
+  return { q: pick("q"), fy: pick("fy") };
+}
+const lastEnd = (s) => [...s.q, ...s.fy].reduce((m, v) => (v.end > m ? v.end : m), "");
+
+export const near = (arr, end, tol = 10) => arr.find((v) => Math.abs(daysBetween(v.end, end)) <= tol) || null;
+
+export const filingUrl = (cik, accn) => accn ? `https://www.sec.gov/Archives/edgar/data/${Number(cik)}/${String(accn).replace(/-/g, "")}/` : null;
+
+// ----------------------------------------------------------------- history table
+// rows: Alpha Vantage quarterlyEarnings; px / spy: parsePrices output; sec: {revenue, epsDil} merged series.
+export function history(rows, px, spy, sec, fye) {
+  const out = [];
+  for (const r of rows) {
+    if (!r.reportedDate || !r.fiscalDateEnding) continue;
+    const fq = fiscalQuarter(r.fiscalDateEnding, fye);
+    const n = (x) => (x == null || x === "None" || x === "" || !isFinite(+x) ? null : +x);
+    const rev = sec?.revenue ? near(sec.revenue.q, r.fiscalDateEnding) : null;
+    const revPY = rev ? near(sec.revenue.q, iso(new Date(toDate(rev.end).getTime() - 364 * DAY)), 12) : null;
+    const eps = sec?.epsDil ? near(sec.epsDil.q, r.fiscalDateEnding) : null;
+    const actual = n(r.reportedEPS), est = n(r.estimatedEPS);
+    const surprise = actual != null && est != null ? actual - est : null;
+    out.push({
+      key: fq.key, label: fq.label, periodEnd: r.fiscalDateEnding, reportedDate: r.reportedDate, reportTime: r.reportTime || "",
+      epsActual: actual, epsEst: est, surprise,
+      surprisePct: surprise != null && est ? surprise / Math.abs(est) : null,
+      result: surprise == null ? null : Math.abs(surprise) < 0.005 ? "In line" : surprise > 0 ? "Beat" : "Miss",
+      revenue: rev, revenueYoY: rev && revPY && revPY.val ? rev.val / revPY.val - 1 : null,
+      epsGaap: eps,
+      move: reaction(px, r.reportedDate, r.reportTime, spy),
+    });
+  }
+  return out.sort((a, b) => (a.reportedDate < b.reportedDate ? 1 : -1));
+}
+
+export function stats(h) {
+  const withMove = h.filter((x) => x.move);
+  const graded = h.filter((x) => x.result);
+  const avg = (a) => (a.length ? a.reduce((s, v) => s + v, 0) / a.length : null);
+  const med = (a) => { if (!a.length) return null; const s = [...a].sort((x, y) => x - y); const m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+  const moves = (rs) => rs.filter((x) => x.move).map((x) => x.move.r1);
+  return {
+    n: h.length, graded: graded.length,
+    beats: graded.filter((x) => x.result === "Beat").length, misses: graded.filter((x) => x.result === "Miss").length,
+    inline: graded.filter((x) => x.result === "In line").length,
+    avgAbs1: avg(withMove.map((x) => Math.abs(x.move.r1))),
+    up: withMove.filter((x) => x.move.r1 > 0).length, withMove: withMove.length,
+    medBeat: med(moves(graded.filter((x) => x.result === "Beat"))), medMiss: med(moves(graded.filter((x) => x.result === "Miss"))),
+    nBeatMove: moves(graded.filter((x) => x.result === "Beat")).length, nMissMove: moves(graded.filter((x) => x.result === "Miss")).length,
+    avgSurprisePct: avg(graded.filter((x) => x.surprisePct != null).map((x) => x.surprisePct)),
+  };
+}
+
+// ----------------------------------------------------------------- guidance scorecard
+// actuals = { revenue, epsDil, grossProfit, opIncome, capex } merged SEC series, earnings = AV quarterly rows.
+export function gradeGuidance(g, call, actuals, earnings, fye) {
+  const res = { ...g, callKey: call.key, callLabel: call.label, callDate: call.reportedDate };
+  const isQ = g.fiscal_quarter >= 1 && g.fiscal_quarter <= 4;
+  res.periodLabel = isQ ? `Q${g.fiscal_quarter} FY${g.fiscal_year}` : `FY${g.fiscal_year}`;
+  const callFq = fiscalQuarter(call.periodEnd, fye);
+  if (g.fiscal_year < callFq.fy || (isQ && g.fiscal_year === callFq.fy && g.fiscal_quarter <= callFq.fq)) {
+    return { ...res, status: "skip", note: "Period is not after the call's quarter, so this isn't guidance." };
+  }
+  const label = `${g.metric_label}`.toLowerCase();
+  if (/organic|constant currency|\bcc\b|comparable|same[- ]store|\bex[- ]|excluding|adjusted/.test(label) && g.metric_key !== "eps_adjusted")
+    return { ...res, status: "manual", note: "Company-specific measure: compare it with the company's own release." };
+  const byKey = (series) => {
+    const arr = isQ ? series?.q : series?.fy;
+    return (arr || []).find((v) => { const f = fiscalQuarter(v.end, fye); return f.fy === g.fiscal_year && (!isQ || f.fq === g.fiscal_quarter); }) || null;
+  };
+  const prior = (series) => {
+    const arr = isQ ? series?.q : series?.fy;
+    return (arr || []).find((v) => { const f = fiscalQuarter(v.end, fye); return f.fy === g.fiscal_year - 1 && (!isQ || f.fq === g.fiscal_quarter); }) || null;
+  };
+  let actual = null, src = [], unit = g.unit, note = "";
+  const k = g.metric_key, gaapOnly = g.basis === "non_gaap";
+  if (k === "revenue" && unit === "usd_millions") { const v = byKey(actuals.revenue); if (v) { actual = v.val / 1e6; src = [v]; if (v.derived) note = "Q4 = fiscal year minus Q1-Q3 (10-K)."; } }
+  else if (k === "revenue_growth" && unit === "percent") {
+    const v = byKey(actuals.revenue), p = prior(actuals.revenue);
+    if (v && p && p.val) { actual = (v.val / p.val - 1) * 100; src = [v, p]; note = "Reported growth vs the same period a year earlier (SEC filings)."; }
+  } else if (k === "eps_gaap" || (k === "eps_adjusted" && g.basis === "gaap")) {
+    const v = byKey(actuals.epsDil); if (v) { actual = v.val; src = [v]; }
+  } else if (k === "eps_adjusted") {
+    const rows = (earnings || []).filter((r) => r.reportedEPS != null && r.reportedEPS !== "None").map((r) => ({ r, f: fiscalQuarter(r.fiscalDateEnding, fye) }))
+      .filter((x) => x.f.fy === g.fiscal_year && (!isQ || x.f.fq === g.fiscal_quarter));
+    if (isQ && rows.length === 1) { actual = +rows[0].r.reportedEPS; note = "Adjusted EPS as tracked by Alpha Vantage (same basis as consensus)."; }
+    if (!isQ && rows.length === 4) { actual = rows.reduce((s, x) => s + +x.r.reportedEPS, 0); note = "Sum of the four quarters' adjusted EPS (Alpha Vantage); the company's own full-year figure can differ by a cent from rounding."; }
+  } else if ((k === "gross_margin" || k === "operating_margin") && unit === "percent" && !gaapOnly) {
+    const num = byKey(k === "gross_margin" ? actuals.grossProfit : actuals.opIncome), den = byKey(actuals.revenue);
+    if (num && den && den.val) { actual = (num.val / den.val) * 100; src = [num, den]; note = "GAAP, from the 10-Q/10-K."; }
+  } else if (k === "capex" && unit === "usd_millions" && !isQ) {
+    const v = byKey(actuals.capex); if (v) { actual = v.val / 1e6; src = [v]; note = "Purchases of property, plant and equipment (cash flow statement)."; }
+  } else {
+    return { ...res, status: "manual", note: k === "free_cash_flow" ? "Free cash flow definitions differ by company, so it isn't auto-graded." : "Not auto-graded: no standard SEC line item for this measure." };
+  }
+  if (actual == null) {
+    const reported = (earnings || []).some((r) => { const f = fiscalQuarter(r.fiscalDateEnding, fye); return f.fy > g.fiscal_year || (f.fy === g.fiscal_year && (isQ ? f.fq >= g.fiscal_quarter : f.fq === 4)); });
+    return { ...res, status: reported ? "nodata" : "pending", note: reported ? (note || "Reported, but the matching figure isn't in the SEC data for this basis.") : "Not reported yet." };
+  }
+  const lo = g.low, hi = g.high;
+  const eps = Math.max(Math.abs(hi ?? lo ?? 0), 1) * 1e-6;
+  let status;
+  if (lo != null && hi != null && Math.abs(hi - lo) <= eps) status = actual > hi + eps ? "above" : actual < lo - eps ? "below" : "met";
+  else if (hi != null && actual > hi + eps) status = "above";
+  else if (lo != null && actual < lo - eps) status = "below";
+  else status = "within";
+  const mid = lo != null && hi != null ? (lo + hi) / 2 : lo ?? hi;
+  return { ...res, status, actual, mid, vsMid: mid ? actual / mid - 1 : null, src, note };
+}

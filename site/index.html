@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Earnings Call Analyzer — JJ Rajgandhi</title>
+  <meta name="description" content="Pick a company and a past earnings call: read the full transcript, a verified one-to-three page snapshot, how the stock reacted, and whether management hit its guidance.">
+  <meta property="og:title" content="Earnings Call Analyzer">
+  <meta property="og:description" content="Transcript, verified call snapshot, price reaction history and a guidance scorecard for any NYSE or Nasdaq company.">
+  <meta property="og:type" content="website">
+  <meta name="theme-color" content="#fcfcfb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#121211" media="(prefers-color-scheme: dark)">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+  <link rel="stylesheet" href="assets/style.css?v=1">
+  <link rel="stylesheet" href="assets/eca.css?v=1">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%230b0b0b'/><path d='M4 5h8M4 8h6M4 11h7' stroke='white' stroke-width='1.6'/></svg>">
+</head>
+<body>
+  <a class="skip" href="#app">Skip to content</a>
+  <header class="top">
+    <div class="wrap top-inner">
+      <a href="#/" class="brand"><span class="mark" aria-hidden="true"></span><span>Earnings Call Analyzer</span></a>
+      <nav id="nav" aria-label="Main">
+        <a href="#/">Search</a>
+        <a href="#/method">Methodology</a>
+        <a href="https://fintechbyjash.github.io/equity-coverage/" target="_blank" rel="noopener">Model Builder ↗</a>
+        <button id="theme-btn" class="theme-btn" aria-label="Toggle dark mode" title="Toggle dark mode">◐</button>
+      </nav>
+    </div>
+  </header>
+  <main id="app" class="wrap" tabindex="-1"><p class="muted loading">Loading…</p></main>
+  <footer class="wrap foot">
+    <section class="foot-me" aria-label="About the author">
+      <div><b>Built by Jash (JJ) Rajgandhi</b>
+        <p>MS in Finance at Hofstra University's Zarb School of Business. Senior Equity Research Analyst on Hofstra's Student Managed Investment Fund.</p></div>
+      <div class="foot-btns">
+        <a class="btn sm primary" href="mailto:jrajgandhi1@pride.hofstra.edu">Email me</a>
+        <a class="btn sm" href="https://www.linkedin.com/in/jashrg" target="_blank" rel="noopener">LinkedIn ↗</a>
+        <a class="btn sm" href="https://fintechbyjash.github.io/equity-coverage/" target="_blank" rel="noopener">Model Builder ↗</a>
+      </div>
+    </section>
+    <span>Transcripts and EPS consensus: Alpha Vantage. Reported figures: SEC EDGAR (10-Q / 10-K XBRL). Prices: Yahoo Finance. Snapshots: Google Gemini, checked line by line against the transcript. For educational purposes only — not investment advice.</span>
+    <span class="note foot-links"><a href="#/method">Methodology</a> · <a href="https://github.com/fintechbyjash/earnings-call-analyzer" target="_blank" rel="noopener">Source code</a></span>
+  </footer>
+  <div id="tip" class="tip" role="tooltip" hidden></div>
+  <div id="sr-live" class="sr-only" aria-live="polite"></div>
+  <script type="module" src="assets/app.js?v=1"></script>
+</body>
+</html>

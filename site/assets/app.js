@@ -1,0 +1,519 @@
+// Earnings Call Analyzer - front end. Routing, data loading and rendering; the maths lives in core.js.
+import * as C from "./core.js";
+
+const app = document.getElementById("app");
+const DEFAULT_API = "https://earnings-call-api.rajgandhij.workers.dev";
+let API = DEFAULT_API;
+const apiReady = fetch("api.json", { cache: "no-store" }).then((r) => (r.ok ? r.json() : {})).then((j) => { if (j.api) API = j.api.replace(/\/$/, ""); }).catch(() => {});
+
+// ----------------------------------------------------------------- small helpers
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const $ = (sel, el = document) => el.querySelector(sel);
+const fmtDate = (d) => (d ? new Date(`${d}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "—");
+const pct = (v, dp = 1, sign = true) => (v == null || !isFinite(v) ? "—" : `${sign && v > 0 ? "+" : ""}${(v * 100).toFixed(dp)}%`);
+const usd = (v, dp = 2) => (v == null || !isFinite(v) ? "—" : `${v < 0 ? "−" : ""}$${Math.abs(v).toFixed(dp)}`);
+const big = (v) => { if (v == null || !isFinite(v)) return "—"; const a = Math.abs(v), s = v < 0 ? "−" : ""; return a >= 1e9 ? `${s}$${(a / 1e9).toFixed(2)}B` : a >= 1e6 ? `${s}$${(a / 1e6).toFixed(1)}M` : `${s}$${a.toLocaleString()}`; };
+const cls = (v) => (v == null ? "" : v > 0 ? "pos" : v < 0 ? "neg" : "");
+const live = (msg) => { const el = document.getElementById("sr-live"); if (el) el.textContent = msg; };
+
+async function api(path) {
+  await apiReady;
+  let r;
+  try { r = await fetch(API + path); }
+  catch (_) { throw Object.assign(new Error("Can't reach the data service. Check your connection and try again."), { code: "network" }); }
+  const ct = r.headers.get("Content-Type") || "";
+  const body = ct.includes("json") ? await r.json().catch(() => ({})) : await r.text();
+  if (!r.ok) throw Object.assign(new Error(body?.error || `Request failed (${r.status})`), { status: r.status, code: body?.code });
+  return body;
+}
+
+const memo = new Map();
+const once = (key, fn) => { if (!memo.has(key)) memo.set(key, fn().catch((e) => { memo.delete(key); throw e; })); return memo.get(key); };
+
+// ----------------------------------------------------------------- data
+const tickers = () => once("tickers", async () => {
+  const j = await api("/api/tickers");
+  const f = j.fields || ["cik", "name", "ticker", "exchange"];
+  const ix = (k) => f.indexOf(k);
+  return (j.data || []).filter((r) => /^(NYSE|Nasdaq)$/i.test(r[ix("exchange")] || ""))
+    .map((r) => ({ cik: r[ix("cik")], name: r[ix("name")], ticker: String(r[ix("ticker")]).toUpperCase(), exchange: r[ix("exchange")] }));
+});
+
+const company = (t) => once(`co:${t}`, async () => {
+  const list = await tickers();
+  const hit = list.find((x) => x.ticker === t);
+  if (!hit) throw Object.assign(new Error(`${t} isn't a NYSE or Nasdaq ticker in SEC's list.`), { code: "unknown" });
+  const sub = await api(`/api/sec/submissions?cik=${hit.cik}`);
+  return { ...hit, name: sub.name || hit.name, fye: sub.fiscalYearEnd || "1231", sic: sub.sicDescription || "" };
+});
+
+const earnings = (t) => once(`earn:${t}`, () => api(`/api/earnings?t=${t}`));
+
+async function callList(co) {
+  const e = await earnings(co.ticker);
+  const todayIso = new Date().toISOString().slice(0, 10);
+  return (e.quarterlyEarnings || []).filter((r) => r.reportedDate && r.reportedDate <= todayIso && r.fiscalDateEnding)
+    .slice(0, 12).map((r) => {
+      const f = C.fiscalQuarter(r.fiscalDateEnding, co.fye);
+      return { ...f, periodEnd: r.fiscalDateEnding, reportedDate: r.reportedDate, reportTime: r.reportTime, cq: C.calendarQuarter(r.fiscalDateEnding) };
+    });
+}
+
+const callData = (t, c, cachedOnly = false) => {
+  const run = () => api(`/api/call?t=${t}&q=${c.key}&cq=${c.cq}${cachedOnly ? "&cached=1" : ""}`);
+  if (cachedOnly) return run();
+  return once(`call:${t}:${c.key}`, run);
+};
+
+const REV_TAGS = ["us-gaap/RevenueFromContractWithCustomerExcludingAssessedTax", "us-gaap/Revenues", "us-gaap/SalesRevenueNet",
+  "us-gaap/RevenueFromContractWithCustomerIncludingAssessedTax", "us-gaap/RevenuesNetOfInterestExpense"];
+const concept = (cik, tag) => once(`c:${cik}:${tag}`, () => api(`/api/sec/concept?cik=${cik}&tag=${tag}`).catch((e) => (e.status === 404 ? null : Promise.reject(e))));
+const secData = (co) => once(`sec:${co.cik}`, async () => {
+  const [revs, eps, gp, oi, capex] = await Promise.all([
+    Promise.all(REV_TAGS.map((t) => concept(co.cik, t))),
+    concept(co.cik, "us-gaap/EarningsPerShareDiluted"), concept(co.cik, "us-gaap/GrossProfit"),
+    concept(co.cik, "us-gaap/OperatingIncomeLoss"), concept(co.cik, "us-gaap/PaymentsToAcquirePropertyPlantAndEquipment"),
+  ]);
+  const s = (c, u) => (c ? C.secSeries(c, u) : null);
+  return { revenue: C.mergeSeries(revs.map((c) => s(c, "USD"))), epsDil: s(eps, "USD/shares") || { q: [], fy: [] },
+           grossProfit: s(gp, "USD"), opIncome: s(oi, "USD"), capex: s(capex, "USD") };
+});
+const prices = (t) => once(`px:${t}`, async () => C.parsePrices(await api(`/api/prices?t=${t}`)));
+
+// ----------------------------------------------------------------- router
+const route = () => location.hash.replace(/^#\/?/, "").split("/").filter(Boolean);
+window.addEventListener("hashchange", render);
+
+async function render() {
+  const [a, b, c, d] = route();
+  document.querySelectorAll("nav a").forEach((el) => el.classList.toggle("on", el.getAttribute("href") === `#/${a || ""}`));
+  hideTip();
+  try {
+    if (!a) return home();
+    if (a === "method") return method();
+    if (a === "c" && b) return companyPage(b.toUpperCase(), c || "call", d);
+    location.hash = "#/";
+  } catch (e) { fail(e); }
+}
+
+function fail(e, el = app) {
+  el.innerHTML = `<div class="callout warn-c"><b>Something went wrong.</b> ${esc(e.message || e)}</div>`;
+}
+
+// ----------------------------------------------------------------- home
+function home() {
+  document.title = "Earnings Call Analyzer — JJ Rajgandhi";
+  app.innerHTML = `
+    <section class="hero"><h1>Read any earnings call in five minutes</h1>
+      <p>Pick a NYSE or Nasdaq company and one of its recent calls. You get the full transcript, a one-to-three page snapshot where every line is checked against what was actually said, how the stock reacted to each report, and a scorecard of the guidance management gave against what the company later reported to the SEC.</p></section>
+    <div class="gen-box"><div class="gen-row">
+      <div class="gen-input"><label class="sr-only" for="q">Company or ticker</label>
+        <input id="q" autocomplete="off" spellcheck="false" placeholder="Company name or ticker, e.g. Cheniere or LNG" aria-autocomplete="list" aria-controls="sugg">
+        <div id="sugg" class="sugg" role="listbox" hidden></div></div>
+      <button class="btn primary big" id="go">Open</button></div>
+      <div class="examples">${["AAPL", "MSFT", "NVDA", "KO", "LNG", "JPM", "NEE"].map((t) => `<button class="chip" data-t="${t}">${t}</button>`).join("")}</div>
+    </div>
+    <div class="grid3" style="margin-top:34px">
+      ${[["1 · The call", "Full transcript by speaker, searchable, and a snapshot of results, outlook, drivers, margins, capital allocation, risks and the analyst Q&A. Every line links to the passage it came from."],
+         ["2 · Market reaction", "EPS against consensus and the stock's move after each report, timed to the right session (before the open or after the close), next to the S&P 500. Revenue and GAAP EPS from the 10-Q/10-K."],
+         ["3 · Guidance scorecard", "Every revenue, EPS, margin and capex target management gave on a call, graded against what the company later reported to the SEC."]]
+        .map(([h, p]) => `<div class="card" style="padding:16px 18px"><b>${h}</b><p class="muted" style="margin:6px 0 0;font-size:14px">${p}</p></div>`).join("")}
+    </div>`;
+  const q = $("#q"), sugg = $("#sugg");
+  let pick = [];
+  const open = (t) => { if (t) location.hash = `#/c/${t.toUpperCase()}`; };
+  const go = async () => {
+    const v = q.value.trim(); if (!v) return;
+    if (pick[0]) return open(pick[0].ticker);
+    open(v.replace(/\s.*$/, ""));
+  };
+  q.addEventListener("input", async () => {
+    const v = q.value.trim().toLowerCase();
+    if (!v) { sugg.hidden = true; pick = []; return; }
+    let list;
+    try { list = await tickers(); } catch (e) { sugg.hidden = true; return; }
+    const exact = list.filter((x) => x.ticker.toLowerCase() === v);
+    const starts = list.filter((x) => x.ticker.toLowerCase().startsWith(v) && !exact.includes(x));
+    const named = list.filter((x) => x.name.toLowerCase().includes(v) && !exact.includes(x) && !starts.includes(x));
+    pick = [...exact, ...starts.slice(0, 4), ...named].slice(0, 8);
+    sugg.innerHTML = pick.map((x, i) => `<div class="sg" role="option" data-t="${esc(x.ticker)}" id="sg${i}"><b>${esc(x.ticker)}</b>${esc(x.name)} <span class="note">${esc(x.exchange)}</span></div>`).join("");
+    sugg.hidden = !pick.length;
+  });
+  sugg.addEventListener("mousedown", (e) => { const el = e.target.closest(".sg"); if (el) open(el.dataset.t); });
+  q.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); if (e.key === "Escape") sugg.hidden = true; });
+  q.addEventListener("blur", () => setTimeout(() => (sugg.hidden = true), 150));
+  $("#go").addEventListener("click", go);
+  app.querySelectorAll(".examples .chip").forEach((b) => b.addEventListener("click", () => open(b.dataset.t)));
+  q.focus();
+  tickers().catch(() => {});
+}
+
+// ----------------------------------------------------------------- company shell
+async function companyPage(t, tab, q) {
+  app.innerHTML = `<p class="muted loading"><span class="spin"></span>Loading ${esc(t)}…</p>`;
+  const co = await company(t).catch((e) => { fail(e); return null; });
+  if (!co) return;
+  let calls;
+  try { calls = await callList(co); } catch (e) { return fail(e); }
+  document.title = `${co.ticker} earnings calls — Earnings Call Analyzer`;
+  const tabs = [["call", "1", "The call"], ["reaction", "2", "Market reaction"], ["guidance", "3", "Guidance scorecard"]];
+  const qSuffix = q ? `/${q}` : "";
+  app.innerHTML = `
+    <div class="dhead" style="margin-top:28px"><div>
+      <a class="crumb" href="#/">← Search</a>
+      <h1 style="margin:6px 0 2px"><span class="tk">${esc(co.ticker)}</span> ${esc(co.name)}</h1>
+      <div class="sub muted">${esc(co.exchange)}${co.sic ? ` · ${esc(co.sic)}` : ""} · fiscal year ends ${fyeText(co.fye)}</div></div></div>
+    <nav class="tabs" aria-label="Sections">${tabs.map(([k, n, l]) => `<a href="#/c/${co.ticker}/${k}${k === "call" ? qSuffix : ""}" class="${tab === k ? "on" : ""}" ${tab === k ? 'aria-current="page"' : ""}><span class="n">${n}</span>${l}</a>`).join("")}</nav>
+    <div id="pane"></div>`;
+  const pane = $("#pane");
+  if (!calls.length) { pane.innerHTML = `<div class="callout">Alpha Vantage has no earnings history for ${esc(co.ticker)}, so there are no calls to show.</div>`; return; }
+  try {
+    if (tab === "reaction") await reactionTab(pane, co, calls);
+    else if (tab === "guidance") await guidanceTab(pane, co, calls);
+    else await callTab(pane, co, calls, q);
+  } catch (e) { fail(e, pane); }
+}
+
+const fyeText = (f) => { const m = Number(String(f).slice(0, 2)), d = Number(String(f).slice(2)); return new Date(Date.UTC(2001, m - 1, d)).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }); };
+const callOption = (c) => `${c.label} — reported ${fmtDate(c.reportedDate)}`;
+
+// ----------------------------------------------------------------- tab 1: the call
+async function callTab(pane, co, calls, qKey) {
+  const c = calls.find((x) => x.key === qKey) || calls[0];
+  pane.innerHTML = `
+    <div class="callbar">
+      <label class="sr-only" for="callsel">Earnings call</label>
+      <select id="callsel">${calls.map((x) => `<option value="${x.key}" ${x.key === c.key ? "selected" : ""}>${esc(callOption(x))}</option>`).join("")}</select>
+      <div class="toggle" role="tablist"><button class="on" data-v="snap" role="tab" aria-selected="true">Snapshot</button><button data-v="tx" role="tab" aria-selected="false">Full transcript</button></div>
+      <button class="btn no-print" id="print">Print / save PDF</button>
+    </div>
+    <div id="callbody"><div class="card" style="padding:22px"><span class="spin"></span><span id="stage">Fetching the transcript…</span>
+      <p class="note" style="margin:8px 0 0">The first time a call is opened it takes 30–60 seconds: the transcript is fetched and the snapshot is written and checked. After that it opens instantly for everyone.</p></div></div>`;
+  $("#callsel").addEventListener("change", (e) => { location.hash = `#/c/${co.ticker}/call/${e.target.value}`; });
+  $("#print").addEventListener("click", () => { showView("snap"); window.print(); });
+  const views = pane.querySelectorAll(".toggle button");
+  const showView = (v) => {
+    views.forEach((b) => { b.classList.toggle("on", b.dataset.v === v); b.setAttribute("aria-selected", b.dataset.v === v); });
+    const s = $("#snapv"), x = $("#txv"); if (s) s.hidden = v !== "snap"; if (x) x.hidden = v !== "tx";
+  };
+  views.forEach((b) => b.addEventListener("click", () => showView(b.dataset.v)));
+  setTimeout(() => { const st = $("#stage"); if (st) st.textContent = "Writing the snapshot and checking every line against the transcript…"; }, 4000);
+
+  let d;
+  try { d = await callData(co.ticker, c); }
+  catch (e) { return fail(e, $("#callbody")); }
+  const body = $("#callbody");
+  if (d.status !== "ok") {
+    body.innerHTML = `<div class="callout">Alpha Vantage doesn't have a transcript for ${esc(co.ticker)}'s ${esc(c.label)} call (reported ${fmtDate(c.reportedDate)}). Some smaller companies and very recent calls aren't covered; try another quarter.</div>`;
+    return;
+  }
+  const turns = d.transcript.turns;
+  const v = d.summary ? C.verifySummary(d.summary.data, turns) : null;
+  body.innerHTML = `<div id="snapv">${v ? snapshotHtml(co, c, v, d.summary, turns) : `<div class="callout warn-c">${esc(d.summaryError?.message || "The snapshot isn't available.")} The full transcript is ready.</div>`}</div>
+    <div id="txv" hidden>${transcriptHtml(d.transcript, c)}</div>`;
+  if (!v) showView("tx");
+
+  body.addEventListener("click", (e) => {
+    const b = e.target.closest(".src-btn");
+    if (!b) return;
+    const box = b.parentElement.querySelector(".qline");
+    if (!box) return jump(+b.dataset.turn, b.dataset.q);
+    box.hidden = !box.hidden; b.textContent = box.hidden ? "source" : "hide";
+  });
+  const jump = (i, quote) => {
+    showView("tx");
+    const el = document.getElementById(`turn-${i}`);
+    if (!el) return;
+    const p = el.querySelector("p");
+    p.innerHTML = highlight(turns[i].content, quote);
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    el.classList.add("flash"); setTimeout(() => el.classList.remove("flash"), 1600);
+  };
+  body.addEventListener("click", (e) => { const a = e.target.closest("[data-jump]"); if (a) { e.preventDefault(); jump(+a.dataset.jump, a.dataset.q); } });
+
+  const fi = $("#txfind");
+  if (fi) fi.addEventListener("input", () => {
+    const term = fi.value.trim();
+    let hits = 0;
+    body.querySelectorAll(".turn").forEach((el) => {
+      const i = +el.dataset.i, p = el.querySelector("p"), text = turns[i].content;
+      if (!term) { p.textContent = text; el.hidden = false; return; }
+      const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+      const m = text.match(re);
+      el.hidden = !m; hits += m ? m.length : 0;
+      p.innerHTML = m ? esc(text).replace(new RegExp(esc(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), (x) => `<mark>${x}</mark>`) : esc(text);
+    });
+    $("#txcount").textContent = term ? `${hits} match${hits === 1 ? "" : "es"}` : "";
+  });
+  live(`${co.ticker} ${c.label} call loaded`);
+}
+
+function highlight(text, quote) {
+  if (!quote) return esc(text);
+  const words = quote.split(/\s+/).filter(Boolean);
+  // find the shortest span of the original text that normalizes to (most of) the quote
+  const nq = C.norm(quote);
+  const idx = C.norm(text).indexOf(nq);
+  if (idx >= 0) {
+    // map normalized position back: walk the original text, normalizing word by word
+    const tokens = [...text.matchAll(/\S+/g)];
+    for (let s = 0; s < tokens.length; s++) {
+      let acc = "";
+      for (let e = s; e < Math.min(tokens.length, s + words.length + 12); e++) {
+        acc = C.norm(text.slice(tokens[s].index, tokens[e].index + tokens[e][0].length));
+        if (acc.length >= nq.length) {
+          if (acc.startsWith(nq) || acc === nq) {
+            const a = tokens[s].index, b = tokens[e].index + tokens[e][0].length;
+            return `${esc(text.slice(0, a))}<mark>${esc(text.slice(a, b))}</mark>${esc(text.slice(b))}`;
+          }
+          break;
+        }
+      }
+    }
+  }
+  return esc(text);
+}
+
+function snapshotHtml(co, c, v, summary, turns) {
+  const pts = (arr) => `<ul class="pts">${arr.map((p) => `<li>${esc(p.text)}<button class="src-btn" data-turn="${p.turn}" data-q="${esc(p.quote)}" title="Show the quote this line comes from">source</button>
+      <span class="qline" hidden>“${esc(p.quote)}” — <a href="#" data-jump="${p.turn}" data-q="${esc(p.quote)}">${esc(turns[p.turn]?.speaker || "transcript")}${turns[p.turn]?.title ? `, ${esc(turns[p.turn].title)}` : ""}</a></span></li>`).join("")}</ul>`;
+  const g = v.guidance.length ? `<h3>Guidance given on this call</h3><div class="scroll"><table><thead><tr><th>Metric</th><th>Period</th><th class="r">Guidance</th><th>Change</th></tr></thead><tbody>
+      ${v.guidance.map((x) => `<tr><td>${esc(x.metric_label)}${x.basis !== "unspecified" ? ` <span class="note">${x.basis === "gaap" ? "GAAP" : "non-GAAP"}</span>` : ""}</td><td>${x.fiscal_quarter ? `Q${x.fiscal_quarter} ` : ""}FY${x.fiscal_year}</td>
+        <td class="r num">${guideText(x)}</td><td>${esc(x.change === "unclear" ? "—" : x.change)}</td></tr>`).join("")}</tbody></table></div>` : "";
+  const qa = v.qa.length ? `<h3>Analyst Q&amp;A</h3><dl class="qa">${v.qa.map((x) => `<dt>${esc(x.question)} <span class="who">${esc([x.analyst, x.firm].filter(Boolean).join(", "))}</span></dt>
+      <dd>${esc(x.answer)}<button class="src-btn" data-turn="${x.turn}" data-q="${esc(x.quote)}">source</button><span class="qline" hidden>“${esc(x.quote)}” — <a href="#" data-jump="${x.turn}" data-q="${esc(x.quote)}">${esc(turns[x.turn]?.speaker || "transcript")}</a></span></dd>`).join("")}</dl>` : "";
+  const removed = v.removed.length ? `<details class="removed"><summary>${v.removed.length} line${v.removed.length === 1 ? "" : "s"} removed because they couldn't be matched to the transcript</summary>
+      <ul>${v.removed.map((r) => `<li><b>${esc(r.where)}:</b> ${esc(r.text)} <span class="note">— ${esc(r.why)}</span></li>`).join("")}</ul></details>` : "";
+  return `<article class="card snap">
+    <div class="note" style="margin-bottom:6px">${esc(co.ticker)} · ${esc(c.label)} earnings call · reported ${fmtDate(c.reportedDate)}</div>
+    ${v.headline ? `<h2 class="hl">${esc(v.headline)}</h2>` : ""}
+    <div class="meta">${v.tone ? `<span class="tone ${esc(v.tone.label)}">Tone: ${esc(v.tone.label)}</span>${v.tone.reason ? `<span>${esc(v.tone.reason)}</span>` : ""}` : ""}
+      <span class="verified" title="Each line's quote was found in the transcript and every number in the line appears in its quote">${v.stats.kept} of ${v.stats.total} lines verified against the transcript</span></div>
+    ${v.sections.map((s) => `<h3>${esc(s.title)}</h3>${pts(s.points)}`).join("")}
+    ${g}${qa}${removed}
+    <p class="srcs">Transcript: Alpha Vantage (${turns.length} speaker turns). Snapshot written by ${esc(summary.model)} on ${fmtDate(summary.created.slice(0, 10))}, then checked in your browser: a line is shown only if its quote is in the transcript and every number in it appears in that quote. Click “source” on any line to see the passage.</p>
+  </article>`;
+}
+
+function guideText(x) {
+  const f = (n) => (n == null ? "" : x.unit === "usd_millions" ? (Math.abs(n) >= 1000 ? `$${(n / 1000).toFixed(n % 100 ? 2 : 1)}B` : `$${n.toLocaleString()}M`)
+    : x.unit === "usd_per_share" ? `$${n.toFixed(2)}` : x.unit === "percent" ? `${n}%` : String(n));
+  if (x.low != null && x.high != null) return x.low === x.high ? f(x.low) : `${f(x.low)} – ${f(x.high)}`;
+  return x.low != null ? `≥ ${f(x.low)}` : `≤ ${f(x.high)}`;
+}
+
+function transcriptHtml(tr, c) {
+  return `<div class="card tx">
+    <div class="tx-tools"><label class="sr-only" for="txfind">Search the transcript</label><input id="txfind" placeholder="Search the transcript (e.g. margin, China, buyback)"><span id="txcount" class="note"></span>
+      <span class="note">${tr.turns.length} turns · ${tr.turns.reduce((s, t) => s + t.content.split(/\s+/).length, 0).toLocaleString()} words</span></div>
+    ${tr.turns.map((t, i) => `<div class="turn ${/operator/i.test(t.speaker) ? "op" : ""}" id="turn-${i}" data-i="${i}"><div class="who">${esc(t.speaker || "Speaker")}<span>${esc(t.title)}</span><span class="ix">#${i}</span></div><p>${esc(t.content)}</p></div>`).join("")}
+    <p class="note" style="padding:12px 22px">Source: Alpha Vantage earnings call transcript, ${esc(tr.quarter || c.key)}${tr.requested && tr.quarter && tr.requested !== tr.quarter ? ` (requested ${esc(tr.requested)})` : ""}.</p>
+  </div>`;
+}
+
+// ----------------------------------------------------------------- tab 2: market reaction
+async function reactionTab(pane, co, calls) {
+  pane.innerHTML = `<p class="muted"><span class="spin"></span>Loading prices, consensus and SEC filings…</p>`;
+  const [e, px, spy, sec] = await Promise.all([earnings(co.ticker), prices(co.ticker), prices("SPY").catch(() => []), secData(co).catch(() => null)]);
+  const h = C.history((e.quarterlyEarnings || []).slice(0, 24), px, spy, sec, co.fye).filter((r) => r.reportedDate <= new Date().toISOString().slice(0, 10));
+  const s = C.stats(h);
+  const sel = location.hash.split("/")[4];
+  const chartRows = h.filter((r) => r.move).slice(0, 16).reverse();
+  pane.innerHTML = `
+    <div class="tiles">
+      <div class="tile"><div class="k">EPS beat rate</div><div class="v">${s.graded ? `${s.beats}/${s.graded}` : "—"}</div><div class="note">${s.graded ? `${Math.round((s.beats / s.graded) * 100)}% of reports beat consensus${s.inline ? `; ${s.inline} in line` : ""}` : "no consensus data"}</div></div>
+      <div class="tile"><div class="k">Average move</div><div class="v">${s.avgAbs1 == null ? "—" : `±${(s.avgAbs1 * 100).toFixed(1)}%`}</div><div class="note">absolute 1-day move, ${s.withMove} reports</div></div>
+      <div class="tile"><div class="k">Up after report</div><div class="v">${s.withMove ? `${s.up}/${s.withMove}` : "—"}</div><div class="note">reports followed by a 1-day gain</div></div>
+      <div class="tile"><div class="k">Median move: beat / miss</div><div class="v">${pct(s.medBeat)} / ${pct(s.medMiss)}</div><div class="note">${s.nBeatMove} beats, ${s.nMissMove} misses</div></div>
+    </div>
+    <section class="card" style="margin-bottom:22px"><div class="card-h"><h2>1-day move after each report</h2><span class="note">oldest → newest</span></div>
+      <div class="mv-chart">${moveChart(chartRows)}</div>
+      <div class="legend-row"><span><i style="background:var(--up)"></i>Stock up</span><span><i style="background:var(--down)"></i>Stock down</span><span>B = EPS beat · M = miss · = in line</span></div></section>
+    <section class="card"><div class="card-h"><h2>Report by report</h2><span class="note">${h.length} quarters</span></div>
+      <div class="scroll"><table class="hist">
+        <thead><tr><th>Quarter</th><th>Reported</th><th class="r">EPS est.</th><th class="r">EPS actual</th><th class="r">Surprise</th><th>Result</th>
+          <th class="r">Revenue</th><th class="r">YoY</th><th class="r">GAAP EPS</th><th class="r">1-day</th><th class="r">vs S&amp;P</th><th class="r">3-day</th></tr></thead>
+        <tbody>${h.map((r) => rowHtml(r, co, calls, sel)).join("")}</tbody></table></div></section>
+    <div class="srcs">
+      <b>How each number is measured.</b> EPS estimate and actual: Alpha Vantage (adjusted EPS, the same basis as the consensus it is compared with). Revenue and GAAP diluted EPS: SEC EDGAR XBRL from the company's 10-Q / 10-K, as first reported; a Q4 marked * is the fiscal year minus Q1–Q3 from the 10-K. Price moves use dividend- and split-adjusted closes (Yahoo Finance): a report before the open is measured from the prior close to that day's close; a report after the close from that day's close to the next session's close; † means the release time wasn't published, so after the close is assumed. vs S&amp;P = the stock's move minus SPY's over the same sessions. 3-day = close of the third session after the report vs the same base. Hover a move to see the exact closing dates used. Click a quarter to open its call.
+    </div>`;
+  bindChartTips(pane, chartRows);
+}
+
+function rowHtml(r, co, calls, sel) {
+  const m = r.move;
+  const call = calls.find((c) => c.key === r.key);
+  const fl = r.revenue ? C.filingUrl(co.cik, r.revenue.accn) : null;
+  return `<tr class="${sel === r.key ? "cur" : ""}">
+    <td>${call ? `<a href="#/c/${co.ticker}/call/${r.key}" title="Open this call">${esc(r.label)}</a>` : esc(r.label)}<div class="note">ended ${fmtDate(r.periodEnd)}</div></td>
+    <td>${fmtDate(r.reportedDate)}<div class="note">${m ? esc(m.timing) + (m.assumed ? " †" : "") : esc(r.reportTime || "")}</div></td>
+    <td class="r num">${usd(r.epsEst)}</td><td class="r num">${usd(r.epsActual)}</td>
+    <td class="r num ${cls(r.surprise)}">${r.surprise == null ? "—" : `${usd(r.surprise)}${r.surprisePct != null ? `<div class="note">${pct(r.surprisePct)}</div>` : ""}`}</td>
+    <td>${r.result ? `<span class="res ${r.result.split(" ")[0]}">${r.result}</span>` : "—"}</td>
+    <td class="r num">${r.revenue ? `${fl ? `<a href="${fl}" target="_blank" rel="noopener" title="${esc(r.revenue.form)} filed ${esc(r.revenue.filed)} · ${esc(r.revenue.tag)}">${big(r.revenue.val)}</a>` : big(r.revenue.val)}${r.revenue.derived ? "*" : ""}` : "—"}</td>
+    <td class="r num ${cls(r.revenueYoY)}">${pct(r.revenueYoY)}</td>
+    <td class="r num">${r.epsGaap ? usd(r.epsGaap.val) : "—"}</td>
+    <td class="r num ${cls(m?.r1)}" ${m ? `title="Close ${esc(m.baseDate)} → close ${esc(m.day0Date)}"` : ""}>${m ? pct(m.r1) : "—"}</td>
+    <td class="r num ${cls(m?.x1)}">${m ? pct(m.x1) : "—"}</td>
+    <td class="r num ${cls(m?.r3)}" ${m?.day2Date ? `title="Close ${esc(m.baseDate)} → close ${esc(m.day2Date)}"` : ""}>${m ? pct(m.r3) : "—"}</td></tr>`;
+}
+
+function moveChart(rows) {
+  if (!rows.length) return `<p class="note">No price data around the report dates.</p>`;
+  const W = 720, H = 220, L = 44, R = 8, T = 10, B = 34;
+  const max = Math.max(0.02, ...rows.map((r) => Math.abs(r.move.r1)));
+  const step = max > 0.15 ? 0.1 : max > 0.06 ? 0.05 : 0.02;
+  const top = Math.ceil(max / step) * step;
+  const y = (v) => T + ((top - v) / (2 * top)) * (H - T - B);
+  const bw = (W - L - R) / rows.length, w = Math.min(28, bw * 0.6);
+  const ticks = []; for (let v = -top; v <= top + 1e-9; v += step) ticks.push(+v.toFixed(4));
+  const bar = (x, v) => {
+    const y0 = y(0), y1 = y(v), h = Math.abs(y1 - y0), r = Math.min(4, h, w / 2);
+    if (h < 0.5) return `<rect x="${x - w / 2}" y="${y0 - 0.5}" width="${w}" height="1" fill="var(--ink-3)"/>`;
+    const xl = x - w / 2, xr = x + w / 2;
+    return v > 0
+      ? `<path d="M${xl},${y0} V${y1 + r} Q${xl},${y1} ${xl + r},${y1} H${xr - r} Q${xr},${y1} ${xr},${y1 + r} V${y0} Z" fill="var(--up)"/>`
+      : `<path d="M${xl},${y0} V${y1 - r} Q${xl},${y1} ${xl + r},${y1} H${xr - r} Q${xr},${y1} ${xr},${y1 - r} V${y0} Z" fill="var(--down)"/>`;
+  };
+  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="1-day stock move after each of the last ${rows.length} earnings reports">
+    ${ticks.map((v) => `<line class="${v === 0 ? "zero" : "grid"}" x1="${L}" x2="${W - R}" y1="${y(v)}" y2="${y(v)}"/><text x="${L - 6}" y="${y(v) + 4}" text-anchor="end">${v > 0 ? "+" : ""}${Math.round(v * 100)}%</text>`).join("")}
+    ${rows.map((r, i) => { const x = L + bw * i + bw / 2; return `<g class="bar" data-i="${i}"><rect class="hit" x="${L + bw * i}" y="${T}" width="${bw}" height="${H - T - B + 26}"/>${bar(x, r.move.r1)}
+      <text x="${x}" y="${H - B + 14}" text-anchor="middle">${r.label.replace(/ FY(\d\d)(\d\d)/, " '$2")}</text><text x="${x}" y="${H - B + 27}" text-anchor="middle">${r.result === "Beat" ? "B" : r.result === "Miss" ? "M" : r.result ? "=" : ""}</text></g>`; }).join("")}
+  </svg>`;
+}
+
+const tip = document.getElementById("tip");
+function hideTip() { if (tip) tip.hidden = true; }
+function bindChartTips(root, rows) {
+  root.querySelectorAll(".mv-chart .bar").forEach((g) => {
+    const r = rows[+g.dataset.i];
+    const show = (ev) => {
+      tip.innerHTML = `<div>${esc(r.label)} · reported ${fmtDate(r.reportedDate)}</div>
+        <div>1-day <b>${pct(r.move.r1)}</b> · vs S&amp;P <b>${pct(r.move.x1)}</b></div>
+        <div>EPS <b>${usd(r.epsActual)}</b> vs <b>${usd(r.epsEst)}</b> est. ${r.result ? `(${r.result})` : ""}</div>`;
+      tip.hidden = false;
+      const x = Math.min(ev.clientX + 14, window.innerWidth - tip.offsetWidth - 8);
+      tip.style.left = `${x}px`; tip.style.top = `${ev.clientY + 14}px`;
+      g.classList.add("sel");
+    };
+    g.addEventListener("mousemove", show);
+    g.addEventListener("mouseleave", () => { hideTip(); g.classList.remove("sel"); });
+  });
+}
+
+// ----------------------------------------------------------------- tab 3: guidance scorecard
+async function guidanceTab(pane, co, calls) {
+  pane.innerHTML = `<p class="muted"><span class="spin"></span>Loading analyzed calls and SEC filings…</p>`;
+  const recent = calls.slice(0, 8);
+  const [sec, e, cached] = await Promise.all([
+    secData(co), earnings(co.ticker),
+    Promise.all(recent.map((c) => callData(co.ticker, c, true).catch(() => null))),
+  ]);
+  const draw = (results) => {
+    const items = [];
+    const done = [], todo = [];
+    results.forEach((d, i) => {
+      const c = recent[i];
+      if (d && d.status === "ok" && d.summary) {
+        done.push(c);
+        const v = C.verifySummary(d.summary.data, d.transcript.turns);
+        for (const g of v.guidance) items.push(C.gradeGuidance(g, c, sec, e.quarterlyEarnings, co.fye));
+      } else if (!d || d.status !== "unavailable") todo.push(c);
+    });
+    const shown = items.filter((x) => x.status !== "skip");
+    const graded = shown.filter((x) => ["above", "within", "met", "below"].includes(x.status));
+    const cnt = (k) => graded.filter((x) => (Array.isArray(k) ? k.includes(x.status) : x.status === k)).length;
+    pane.innerHTML = `
+      ${todo.length ? `<div class="callout">${done.length ? `${done.length} of the last ${recent.length} calls are analyzed.` : "None of this company's recent calls have been analyzed yet."}
+        <button class="btn sm primary" id="more" style="margin-left:8px">Analyze ${Math.min(4, todo.length)} more call${Math.min(4, todo.length) === 1 ? "" : "s"}</button>
+        <span class="note" style="margin-left:6px">Uses ${Math.min(4, todo.length)} of the site's 25 free transcript requests today; takes about a minute each.</span><div id="moreprog" class="note"></div></div>` : ""}
+      <div class="tiles">
+        <div class="tile"><div class="k">Targets graded</div><div class="v">${graded.length}</div><div class="note">${shown.length - graded.length} pending or not gradable</div></div>
+        <div class="tile"><div class="k">Above the high end</div><div class="v up">${cnt("above")}</div><div class="note">${graded.length ? `${Math.round((cnt("above") / graded.length) * 100)}% of graded` : "—"}</div></div>
+        <div class="tile"><div class="k">Within range / met</div><div class="v">${cnt(["within", "met"])}</div><div class="note">${graded.length ? `${Math.round((cnt(["within", "met"]) / graded.length) * 100)}% of graded` : "—"}</div></div>
+        <div class="tile"><div class="k">Below the low end</div><div class="v" style="color:var(--down)">${cnt("below")}</div><div class="note">${graded.length ? `${Math.round((cnt("below") / graded.length) * 100)}% of graded` : "—"}</div></div>
+      </div>
+      ${graded.length >= 3 ? `<p style="margin:-14px 0 22px">${verdict(cnt("above"), cnt(["within", "met"]), cnt("below"), graded.length)}</p>` : ""}
+      <section class="card"><div class="card-h"><h2>Every target management gave</h2><span class="note">${shown.length} item${shown.length === 1 ? "" : "s"} from ${done.length} call${done.length === 1 ? "" : "s"}</span></div>
+        ${shown.length ? `<div class="scroll"><table><thead><tr><th>Given on</th><th>Metric</th><th>Period</th><th class="r">Guidance</th><th class="r">Actual</th><th>Result</th><th>What they said</th></tr></thead><tbody>
+          ${shown.sort((a, b) => (a.callDate < b.callDate ? 1 : -1)).map((x) => `<tr>
+            <td><a href="#/c/${co.ticker}/call/${x.callKey}">${esc(x.callLabel)}</a><div class="note">${fmtDate(x.callDate)}</div></td>
+            <td>${esc(x.metric_label)}${x.basis !== "unspecified" ? `<div class="note">${x.basis === "gaap" ? "GAAP" : "non-GAAP"}${x.change !== "unclear" ? ` · ${esc(x.change)}` : ""}</div>` : x.change !== "unclear" ? `<div class="note">${esc(x.change)}</div>` : ""}</td>
+            <td>${esc(x.periodLabel)}</td><td class="r num">${guideText(x)}</td>
+            <td class="r num">${x.actual == null ? "—" : actualText(x)}${x.src?.[0] ? `<div class="note"><a href="${C.filingUrl(co.cik, x.src[0].accn)}" target="_blank" rel="noopener">${esc(x.src[0].form)}</a></div>` : ""}</td>
+            <td><span class="res ${x.status}">${statusText(x.status)}</span>${x.note ? `<div class="note" style="max-width:220px">${esc(x.note)}</div>` : ""}</td>
+            <td class="gq">“${esc(x.quote)}”</td></tr>`).join("")}</tbody></table></div>`
+          : `<p class="note" style="padding:16px 18px">${done.length ? "No explicit numeric guidance was found on the analyzed calls." : "Analyze a few calls to build the scorecard."}</p>`}
+      </section>
+      <div class="srcs"><b>How grading works.</b> Targets are pulled from each call's snapshot, and kept only if the quote is in the transcript and the numbers are in the quote. They are compared with what the company later reported: revenue, GAAP EPS, gross and operating margin and capex from its 10-Q / 10-K on SEC EDGAR (as first reported), and adjusted EPS from Alpha Vantage, the same basis analysts use. Above = beat the top of the range; below = missed the bottom; met = hit a point estimate. Company-specific measures (organic growth, adjusted margins, free cash flow) are listed but not auto-graded, because no standard filing line matches them.</div>`;
+    const more = $("#more");
+    if (more) more.addEventListener("click", async () => {
+      more.disabled = true;
+      const batch = todo.slice(0, 4);
+      for (const [k, c] of batch.entries()) {
+        $("#moreprog").innerHTML = `<span class="spin"></span>Analyzing ${esc(c.label)} (${k + 1} of ${batch.length})…`;
+        try { const d = await callData(co.ticker, c); results[recent.indexOf(c)] = d; }
+        catch (err) { $("#moreprog").textContent = err.message; if (err.status === 429) break; }
+      }
+      draw(results);
+    });
+  };
+  draw(cached);
+}
+
+function verdict(a, w, b, n) {
+  const ap = a / n, bp = b / n;
+  if (ap >= 0.5 && bp <= 0.15) return `<b>Pattern:</b> management tends to guide conservatively — ${a} of ${n} graded targets ended above the high end.`;
+  if (bp >= 0.35) return `<b>Pattern:</b> management has tended to over-promise — ${b} of ${n} graded targets ended below the low end.`;
+  return `<b>Pattern:</b> results mostly land inside the ranges management gives (${w} of ${n} within or met).`;
+}
+const statusText = (s) => ({ above: "Above range", within: "Within range", met: "Met", below: "Below range", pending: "Pending", manual: "Not auto-graded", nodata: "No matching data" }[s] || s);
+function actualText(x) {
+  const n = x.actual;
+  if (x.unit === "usd_millions") return Math.abs(n) >= 1000 ? `$${(n / 1000).toFixed(2)}B` : `$${n.toFixed(0)}M`;
+  if (x.unit === "usd_per_share") return `$${n.toFixed(2)}`;
+  if (x.unit === "percent") return `${n.toFixed(1)}%`;
+  return n.toFixed(2);
+}
+
+// ----------------------------------------------------------------- methodology
+function method() {
+  document.title = "Methodology — Earnings Call Analyzer";
+  app.innerHTML = `<article class="doc" style="max-width:760px;padding:34px 0">
+    <h1>Methodology and sources</h1>
+    <p>The goal is that every number on this site can be traced to a primary source in one or two clicks. Where a figure can't be measured cleanly it is left blank, not estimated.</p>
+    <h2>Tab 1 · The call</h2>
+    <p>Transcripts come from Alpha Vantage's earnings call transcript API, split into speaker turns. The snapshot is written by Google Gemini with strict rules: every line must come with an exact quote and the index of the turn it came from, and every number in the line must be in that quote. The model's output is not trusted as is. In your browser, each line is checked again:</p>
+    <ul><li>the quote must appear in the transcript (punctuation and spacing are ignored; otherwise at least 90% of its five-word runs must match inside one turn);</li>
+      <li>every number in the line, whether an amount, percent, basis point or multiple, must appear in the quote, after converting units (e.g. $1,200 million = $1.2 billion);</li>
+      <li>the headline and tone line may not contain numbers at all;</li>
+      <li>analyst names and firms are shown only if they appear in the transcript.</li></ul>
+    <p>Lines that fail are removed and listed at the bottom of the snapshot with the reason, so you can see exactly what was dropped. The snapshot is generated once per call and cached; the check runs every time the page opens.</p>
+    <h2>Tab 2 · Market reaction</h2>
+    <ul><li><b>EPS estimate, actual and surprise:</b> Alpha Vantage's earnings history (adjusted EPS, the same basis as the consensus estimate). In line = within half a cent.</li>
+      <li><b>Revenue and GAAP diluted EPS:</b> SEC EDGAR XBRL company concepts from the 10-Q / 10-K, using the value from the first filing that reported that period (later restatements don't overwrite history). Companies that don't file a Q4 figure get Q4 = fiscal year − Q1 − Q2 − Q3, marked *. Per-share Q4 is never derived this way because share counts differ by quarter.</li>
+      <li><b>Price move:</b> dividend- and split-adjusted daily closes. Before-the-open reports: prior close → report-day close. After-the-close reports: report-day close → next session's close. If the release time isn't published, after the close is assumed and marked †. The S&amp;P 500 comparison uses SPY over exactly the same sessions.</li></ul>
+    <h2>Tab 3 · Guidance scorecard</h2>
+    <p>Guidance items come from the snapshot and are subject to the same check: the quote must be in the transcript and the guided numbers must be in the quote. Each target is compared with the reported figure for the period it covers:</p>
+    <ul><li>Revenue, GAAP EPS, gross margin, operating margin (GAAP) and capex: SEC filings, as first reported.</li>
+      <li>Adjusted EPS: Alpha Vantage's reported EPS; full-year = sum of the four quarters.</li>
+      <li>Reported revenue growth: computed from the SEC revenue series. Organic or constant-currency growth, adjusted margins and free cash flow are listed but not graded, since there is no standard filing line for them.</li></ul>
+    <h2>Fiscal quarters</h2>
+    <p>Quarters are labelled in the company's own fiscal calendar, using the fiscal year end on file with the SEC (Apple's quarter ending in December is Q1 FY). 52/53-week calendars that end a few days into a month are handled.</p>
+    <h2>Limits</h2>
+    <p>The site runs on free data tiers: Alpha Vantage allows 25 requests a day, so a new company or call may say the quota is used up; anything already analyzed always opens. Transcript coverage is best for large US companies. Nothing here is investment advice.</p>
+  </article>`;
+}
+
+// ----------------------------------------------------------------- theme
+(() => {
+  const root = document.documentElement;
+  try { const s = localStorage.getItem("eca_theme"); if (s) root.dataset.theme = s; } catch (_) {}
+  document.getElementById("theme-btn")?.addEventListener("click", () => {
+    const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    root.dataset.theme = dark ? "light" : "dark";
+    try { localStorage.setItem("eca_theme", root.dataset.theme); } catch (_) {}
+  });
+})();
+
+render();

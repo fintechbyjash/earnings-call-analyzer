@@ -1,0 +1,82 @@
+name: Deploy API (Cloudflare Worker)
+
+on:
+  push:
+    branches: [main]
+    paths: ["worker/**", ".github/workflows/deploy-worker.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency: { group: worker, cancel-in-progress: false }
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - name: Check secrets
+        id: chk
+        env:
+          CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          ACC: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AV: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          GEM: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          [ -n "$AV" ]  || echo "::warning::ALPHAVANTAGE_API_KEY repo secret is missing - transcripts and EPS history won't load."
+          [ -n "$GEM" ] || echo "::warning::GEMINI_API_KEY repo secret is missing - snapshots won't be written."
+          if [ -z "$CF" ] || [ -z "$ACC" ]; then
+            echo "::error::Add the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repo secrets (same values as the equity-coverage repo), then re-run."
+            exit 1
+          fi
+      - name: Storage for transcripts and snapshots (Workers KV)
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          NAME=earnings-call-cache
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/storage/kv/namespaces"
+          auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          id=$(curl -s -H "$auth" "$api?per_page=100" | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((n['id'] for n in d.get('result') or [] if n['title']=='$NAME'),''))")
+          if [ -z "$id" ]; then
+            id=$(curl -s -X POST -H "$auth" -H "Content-Type: application/json" -d "{\"title\":\"$NAME\"}" "$api" | python3 -c "import json,sys; d=json.load(sys.stdin); print((d.get('result') or {}).get('id',''))")
+          fi
+          [ -n "$id" ] || { echo "::error::Couldn't create the KV namespace. The Cloudflare API token needs 'Workers KV Storage: Edit'."; exit 1; }
+          printf '\n[[kv_namespaces]]\nbinding = "CACHE"\nid = "%s"\n' "$id" >> wrangler.toml
+          echo "KV namespace $NAME: $id"
+      - name: Deploy worker
+        id: wr
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          workingDirectory: worker
+          wranglerVersion: "4"
+      - name: Set API keys on the worker
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AV: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          GEM: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          [ -z "$AV" ]  || printf '%s' "$AV"  | npx -y wrangler@4 secret put ALPHAVANTAGE_API_KEY
+          [ -z "$GEM" ] || printf '%s' "$GEM" | npx -y wrangler@4 secret put GEMINI_API_KEY
+      - name: Publish API URL to the site
+        env:
+          URL: ${{ steps.wr.outputs.deployment-url }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "Worker URL: $URL"
+          [ -n "$URL" ] || { echo "no deployment URL reported"; exit 1; }
+          printf '{"api": "%s"}\n' "${URL%/}" > site/api.json
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add site/api.json
+          git diff --cached --quiet || { git commit -q -m "API URL: $URL" && git push -q origin HEAD:main; }
+          gh workflow run pages.yml --ref main
