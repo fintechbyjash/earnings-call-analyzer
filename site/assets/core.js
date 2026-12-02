@@ -127,8 +127,8 @@ export const years = (text) => [...String(text || "").matchAll(/(?<![\d$.,])(19[
 const KEY_RULES = {
   revenue: (l) => /revenue|sales|top[- ]line/.test(l) && !/ebitda|income|profit|cash|margin|earnings|ebit\b|growth/.test(l),
   revenue_growth: (l) => /revenue|sales|top[- ]line/.test(l) && /growth|grow|increase|%/.test(l),
-  eps_adjusted: (l) => /eps|earnings per share/.test(l),
-  eps_gaap: (l) => /eps|earnings per share/.test(l),
+  eps_adjusted: (l) => /eps|earnings per (diluted )?share|income per (diluted )?share/.test(l),
+  eps_gaap: (l) => /eps|earnings per (diluted )?share|income per (diluted )?share/.test(l),
   gross_margin: (l) => /gross/.test(l),
   operating_margin: (l) => /operating|ebit\b/.test(l) && /margin/.test(l) && !/ebitda/.test(l),
   capex: (l) => /capex|capital expenditure|capital spend|capital investment/.test(l),
