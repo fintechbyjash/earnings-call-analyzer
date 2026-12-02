@@ -1,5 +1,5 @@
 // Earnings Call Analyzer - front end. Routing, data loading and rendering; the maths lives in core.js.
-import * as C from "./core.js";
+import * as C from "./core.js?v=9";
 
 const app = document.getElementById("app");
 const DEFAULT_API = "https://earnings-call-api.rajgandhij.workers.dev";

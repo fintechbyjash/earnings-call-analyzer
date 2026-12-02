@@ -22,6 +22,11 @@ jobs:
         with: { node-version: 22 }
       - name: Tests (calculations, quote checks, fiscal calendars)
         run: node tests/core.test.mjs
+      - name: Stamp this release on every asset URL (so no browser keeps an old copy)
+        run: |
+          V="${GITHUB_SHA::8}"
+          sed -i -E "s/\?v=[0-9a-z]+/?v=$V/g" site/index.html site/assets/app.js
+          grep -o 'v=[0-9a-z]*' site/index.html site/assets/app.js | sort -u
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with: { path: site }
