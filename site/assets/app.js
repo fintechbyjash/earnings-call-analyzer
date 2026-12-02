@@ -51,7 +51,7 @@ const tickers = () => once("tickers", async () => {
   const f = j.fields || ["cik", "name", "ticker", "exchange"];
   const ix = (k) => f.indexOf(k);
   return (j.data || []).filter((r) => /^(NYSE|Nasdaq)$/i.test(r[ix("exchange")] || ""))
-    .map((r) => ({ cik: r[ix("cik")], name: r[ix("name")], ticker: String(r[ix("ticker")]).toUpperCase(), exchange: r[ix("exchange")] }));
+    .map((r) => ({ cik: r[ix("cik")], name: r[ix("name")], ticker: String(r[ix("ticker")]).toUpperCase(), exchange: r[ix("exchange")], ln: String(r[ix("name")]).toLowerCase() }));
 });
 
 const company = (t) => once(`co:${t}`, async () => {
@@ -106,7 +106,10 @@ async function render() {
   try {
     if (!a) return home();
     if (a === "method") return method();
-    if (a === "c" && b) return companyPage(b.toUpperCase(), c || "call", d);
+    if (a === "c" && b) {
+      if (!(shell && shell.t === b.toUpperCase())) window.scrollTo(0, 0);
+      return companyPage(b.toUpperCase(), c || "call", d);
+    }
     location.hash = "#/";
   } catch (e) { fail(e); }
 }
@@ -126,7 +129,8 @@ function home() {
         <input id="q" autocomplete="off" spellcheck="false" placeholder="Company name or ticker, e.g. Cheniere or LNG" aria-autocomplete="list" aria-controls="sugg">
         <div id="sugg" class="sugg" role="listbox" hidden></div></div>
       <button class="btn primary big" id="go">Open</button></div>
-      <div class="examples">${["AAPL", "MSFT", "NVDA", "KO", "LNG", "JPM", "NEE"].map((t) => `<button class="chip" data-t="${t}">${t}</button>`).join("")}</div>
+      <div class="examples" id="ready"></div>
+      <p class="note" id="ready-note" style="margin:10px 0 0">Any NYSE or Nasdaq company works. One nobody has opened yet takes about a minute the first time, then opens instantly for everyone.</p>
     </div>
     <div class="grid3" style="margin-top:34px">
       ${[["1 · The call", "Full transcript by speaker, searchable, and a snapshot of results, outlook, drivers, margins, capital allocation, risks and the analyst Q&A. Every line links to the passage it came from."],
@@ -142,52 +146,82 @@ function home() {
     if (pick[0]) return open(pick[0].ticker);
     open(v.replace(/\s.*$/, ""));
   };
-  q.addEventListener("input", async () => {
+  let tmr = null;
+  q.addEventListener("input", () => { clearTimeout(tmr); tmr = setTimeout(suggest, 90); });
+  async function suggest() {
     const v = q.value.trim().toLowerCase();
     if (!v) { sugg.hidden = true; pick = []; return; }
     let list;
     try { list = await tickers(); } catch (e) { sugg.hidden = true; return; }
     const exact = list.filter((x) => x.ticker.toLowerCase() === v);
     const starts = list.filter((x) => x.ticker.toLowerCase().startsWith(v) && !exact.includes(x));
-    const named = list.filter((x) => x.name.toLowerCase().includes(v) && !exact.includes(x) && !starts.includes(x));
+    const named = [];
+    for (const x of list) { if (x.ln.includes(v) && !exact.includes(x) && !starts.includes(x)) { named.push(x); if (named.length >= 8) break; } }
     pick = [...exact, ...starts.slice(0, 4), ...named].slice(0, 8);
     sugg.innerHTML = pick.map((x, i) => `<div class="sg" role="option" data-t="${esc(x.ticker)}" id="sg${i}"><b>${esc(x.ticker)}</b>${esc(x.name)} <span class="note">${esc(x.exchange)}</span></div>`).join("");
     sugg.hidden = !pick.length;
-  });
+  }
   sugg.addEventListener("mousedown", (e) => { const el = e.target.closest(".sg"); if (el) open(el.dataset.t); });
   q.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); if (e.key === "Escape") sugg.hidden = true; });
   q.addEventListener("blur", () => setTimeout(() => (sugg.hidden = true), 150));
   $("#go").addEventListener("click", go);
-  app.querySelectorAll(".examples .chip").forEach((b) => b.addEventListener("click", () => open(b.dataset.t)));
+  api("/api/ready").then((r) => {
+    const box = $("#ready");
+    if (!box || !r?.companies?.length) return;
+    box.innerHTML = `<span class="note" style="align-self:center">Ready to open instantly:</span>` + r.companies.map((c) =>
+      `<button class="chip" data-t="${esc(c.ticker)}">${esc(c.ticker)}${c.calls ? `<span>${c.calls} call${c.calls === 1 ? "" : "s"}</span>` : ""}</button>`).join("");
+    box.querySelectorAll(".chip").forEach((b) => b.addEventListener("click", () => open(b.dataset.t)));
+  }).catch(() => {});
   q.focus();
   tickers().catch(() => {});
 }
 
 // ----------------------------------------------------------------- company shell
+let shell = null;   // the company header stays on screen while tabs and calls change underneath it
+const TABS = [["call", "1", "The call"], ["reaction", "2", "Market reaction"], ["guidance", "3", "Guidance scorecard"]];
+const idle = (fn) => (window.requestIdleCallback || ((f) => setTimeout(f, 300)))(fn);
+
 async function companyPage(t, tab, q) {
-  app.innerHTML = `<p class="muted loading"><span class="spin"></span><span id="ld">Loading ${esc(t)}…</span></p>`;
-  const co = await company(t).catch((e) => { fail(e); return null; });
-  if (!co) return;
-  let calls;
-  waitNote = (sec) => { const el = $("#ld"); if (el) el.textContent = `Fetching ${t}'s earnings history from Alpha Vantage (first visit today, about 30 seconds)… ${sec}s`; };
-  try { calls = await callList(co); } catch (e) { return fail(e); } finally { waitNote = null; }
-  document.title = `${co.ticker} earnings calls — Earnings Call Analyzer`;
-  const tabs = [["call", "1", "The call"], ["reaction", "2", "Market reaction"], ["guidance", "3", "Guidance scorecard"]];
-  const qSuffix = q ? `/${q}` : "";
-  app.innerHTML = `
-    <div class="dhead" style="margin-top:28px"><div>
-      <a class="crumb" href="#/">← Search</a>
-      <h1 style="margin:6px 0 2px"><span class="tk">${esc(co.ticker)}</span> ${esc(co.name)}</h1>
-      <div class="sub muted">${esc(co.exchange)}${co.sic ? ` · ${esc(co.sic)}` : ""} · fiscal year ends ${fyeText(co.fye)}</div></div></div>
-    <nav class="tabs" aria-label="Sections">${tabs.map(([k, n, l]) => `<a href="#/c/${co.ticker}/${k}${k === "call" ? qSuffix : ""}" class="${tab === k ? "on" : ""}" ${tab === k ? 'aria-current="page"' : ""}><span class="n">${n}</span>${l}</a>`).join("")}</nav>
-    <div id="pane"></div>`;
-  const pane = $("#pane");
+  if (!(shell && shell.t === t && document.body.contains(shell.el))) {
+    shell = null;
+    app.innerHTML = `<p class="muted loading"><span class="spin"></span><span id="ld">Loading ${esc(t)}…</span></p>`;
+    let co, calls;
+    try { co = await company(t); } catch (e) { return fail(e); }
+    const mine = (sec) => { const el = $("#ld"); if (el) el.textContent = `Fetching ${t}'s earnings history from Alpha Vantage (first visit today, about 30 seconds)… ${sec}s`; };
+    waitNote = mine;
+    try { calls = await callList(co); } catch (e) { return fail(e); } finally { if (waitNote === mine) waitNote = null; }
+    if ((route()[1] || "").toUpperCase() !== t) return;          // the visitor already went somewhere else
+    document.title = `${co.ticker} earnings calls — Earnings Call Analyzer`;
+    app.innerHTML = `
+      <div class="dhead" style="margin-top:28px"><div>
+        <a class="crumb" href="#/">← Search</a>
+        <h1 style="margin:6px 0 2px"><span class="tk">${esc(co.ticker)}</span> ${esc(co.name)}</h1>
+        <div class="sub muted">${esc(co.exchange)}${co.sic ? ` · ${esc(co.sic)}` : ""} · fiscal year ends ${fyeText(co.fye)}</div></div></div>
+      <nav class="tabs" aria-label="Sections">${TABS.map(([k, n, l]) => `<a data-k="${k}" href="#/c/${co.ticker}/${k}"><span class="n">${n}</span>${l}</a>`).join("")}</nav>
+      <div id="pane"></div>`;
+    shell = { t, co, calls, el: app.querySelector(".dhead") };
+    // warm the other tabs in the background so switching to them is instant
+    if (calls.length) idle(() => { prices(t).catch(() => {}); prices("SPY").catch(() => {}); secData(co).catch(() => {}); });
+  }
+  const { co, calls } = shell;
+  app.querySelectorAll(".tabs a").forEach((a) => {
+    const on = a.dataset.k === tab;
+    a.classList.toggle("on", on);
+    if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+    if (a.dataset.k === "call" && tab === "call" && q) a.href = `#/c/${co.ticker}/call/${q}`;
+  });
+  const old = $("#pane");
+  const pane = document.createElement("div");
+  pane.id = "pane";
+  pane.style.minHeight = `${old ? old.offsetHeight : 0}px`;     // no collapse-and-jump while the new tab loads
+  old ? old.replaceWith(pane) : app.appendChild(pane);
   if (!calls.length) { pane.innerHTML = `<div class="callout">Alpha Vantage has no earnings history for ${esc(co.ticker)}, so there are no calls to show.</div>`; return; }
   try {
     if (tab === "reaction") await reactionTab(pane, co, calls);
     else if (tab === "guidance") await guidanceTab(pane, co, calls);
     else await callTab(pane, co, calls, q);
-  } catch (e) { fail(e, pane); }
+  } catch (e) { if (pane.isConnected) fail(e, pane); }
+  finally { pane.style.minHeight = ""; }
 }
 
 const fyeText = (f) => { const m = Number(String(f).slice(0, 2)), d = Number(String(f).slice(2)); return new Date(Date.UTC(2001, m - 1, d)).toLocaleDateString("en-US", { month: "long", day: "numeric", timeZone: "UTC" }); };
@@ -195,6 +229,7 @@ const callOption = (c) => `${c.label} — reported ${fmtDate(c.reportedDate)}`;
 
 // ----------------------------------------------------------------- tab 1: the call
 async function callTab(pane, co, calls, qKey) {
+  const q$ = (sel) => pane.querySelector(sel);
   const c = calls.find((x) => x.key === qKey) || calls[0];
   pane.innerHTML = `
     <div class="callbar">
@@ -205,23 +240,25 @@ async function callTab(pane, co, calls, qKey) {
     </div>
     <div id="callbody"><div class="card" style="padding:22px"><span class="spin"></span><span id="stage">Fetching the transcript…</span>
       <p class="note" style="margin:8px 0 0">The first time a call is opened it takes about a minute: the transcript is fetched, then the snapshot is written and checked. After that it opens instantly for everyone.</p></div></div>`;
-  $("#callsel").addEventListener("change", (e) => { location.hash = `#/c/${co.ticker}/call/${e.target.value}`; });
-  $("#print").addEventListener("click", () => { showView("snap"); window.print(); });
+  q$("#callsel").addEventListener("change", (e) => { history.replaceState(null, "", `#/c/${co.ticker}/call/${e.target.value}`); companyPage(co.ticker, "call", e.target.value); });
+  q$("#print").addEventListener("click", () => { showView("snap"); window.print(); });
   const views = pane.querySelectorAll(".toggle button");
   const showView = (v) => {
     views.forEach((b) => { b.classList.toggle("on", b.dataset.v === v); b.setAttribute("aria-selected", b.dataset.v === v); });
-    const s = $("#snapv"), x = $("#txv"); if (s) s.hidden = v !== "snap"; if (x) x.hidden = v !== "tx";
+    const s = q$("#snapv"), x = q$("#txv"); if (s) s.hidden = v !== "snap"; if (x) x.hidden = v !== "tx";
   };
   views.forEach((b) => b.addEventListener("click", () => showView(b.dataset.v)));
   let lastWait = Date.now();
-  waitNote = (sec) => { lastWait = Date.now(); const st = $("#stage"); if (st) st.textContent = `Fetching the transcript from Alpha Vantage… ${sec}s`; };
-  const stage2 = setInterval(() => { const st = $("#stage"); if (st && Date.now() - lastWait > 5500) st.textContent = "Writing the snapshot and checking every line against the transcript (up to a minute)…"; }, 1000);
+  const mine = (sec) => { lastWait = Date.now(); const st = q$("#stage"); if (st) st.textContent = `Fetching the transcript from Alpha Vantage… ${sec}s`; };
+  waitNote = mine;
+  const stage2 = setInterval(() => { const st = q$("#stage"); if (st && Date.now() - lastWait > 5500) st.textContent = "Writing the snapshot and checking every line against the transcript (up to a minute)…"; }, 1000);
 
   let d;
   try { d = await callData(co.ticker, c); }
-  catch (e) { return fail(e, $("#callbody")); }
-  finally { waitNote = null; clearInterval(stage2); }
-  const body = $("#callbody");
+  catch (e) { return fail(e, q$("#callbody")); }
+  finally { if (waitNote === mine) waitNote = null; clearInterval(stage2); }
+  if (!pane.isConnected) return;
+  const body = q$("#callbody");
   if (d.status !== "ok") {
     body.innerHTML = `<div class="callout">Alpha Vantage doesn't have a transcript for ${esc(co.ticker)}'s ${esc(c.label)} call (reported ${fmtDate(c.reportedDate)}). Some smaller companies and very recent calls aren't covered; try another quarter.</div>`;
     return;
@@ -250,20 +287,22 @@ async function callTab(pane, co, calls, qKey) {
   };
   body.addEventListener("click", (e) => { const a = e.target.closest("[data-jump]"); if (a) { e.preventDefault(); jump(+a.dataset.jump, a.dataset.q); } });
 
-  const fi = $("#txfind");
-  if (fi) fi.addEventListener("input", () => {
+  const fi = q$("#txfind");
+  let tmr = null;
+  if (fi) fi.addEventListener("input", () => { clearTimeout(tmr); tmr = setTimeout(findTx, 140); });
+  function findTx() {
     const term = fi.value.trim();
     let hits = 0;
     body.querySelectorAll(".turn").forEach((el) => {
       const i = +el.dataset.i, p = el.querySelector("p"), text = turns[i].content;
-      if (!term) { p.textContent = text; el.hidden = false; return; }
+      if (!term) { if (p.querySelector("mark")) p.textContent = text; el.hidden = false; return; }
       const re = new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
       const m = text.match(re);
       el.hidden = !m; hits += m ? m.length : 0;
       p.innerHTML = m ? esc(text).replace(new RegExp(esc(term).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi"), (x) => `<mark>${x}</mark>`) : esc(text);
     });
-    $("#txcount").textContent = term ? `${hits} match${hits === 1 ? "" : "es"}` : "";
-  });
+    q$("#txcount").textContent = term ? `${hits} match${hits === 1 ? "" : "es"}` : "";
+  }
   live(`${co.ticker} ${c.label} call loaded`);
 }
 
@@ -332,8 +371,10 @@ function transcriptHtml(tr, c) {
 
 // ----------------------------------------------------------------- tab 2: market reaction
 async function reactionTab(pane, co, calls) {
+  const q$ = (sel) => pane.querySelector(sel);
   pane.innerHTML = `<p class="muted"><span class="spin"></span>Loading prices, consensus and SEC filings…</p>`;
   const [e, px, spy, sec] = await Promise.all([earnings(co.ticker), prices(co.ticker), prices("SPY").catch(() => []), secData(co).catch(() => null)]);
+  if (!pane.isConnected) return;
   const h = C.history((e.quarterlyEarnings || []).slice(0, 24), px, spy, sec, co.fye).filter((r) => r.reportedDate <= new Date().toISOString().slice(0, 10));
   const s = C.stats(h);
   const sel = location.hash.split("/")[4];
@@ -422,13 +463,16 @@ function bindChartTips(root, rows) {
 
 // ----------------------------------------------------------------- tab 3: guidance scorecard
 async function guidanceTab(pane, co, calls) {
+  const q$ = (sel) => pane.querySelector(sel);
   pane.innerHTML = `<p class="muted"><span class="spin"></span>Loading analyzed calls and SEC filings…</p>`;
   const recent = calls.slice(0, 8);
   const [sec, e, cached] = await Promise.all([
     secData(co), earnings(co.ticker),
     Promise.all(recent.map((c) => callData(co.ticker, c, true).catch(() => null))),
   ]);
+  if (!pane.isConnected) return;
   const draw = (results) => {
+    if (!pane.isConnected) return;
     const items = [];
     const done = [], todo = [];
     results.forEach((d, i) => {
@@ -465,14 +509,14 @@ async function guidanceTab(pane, co, calls) {
           : `<p class="note" style="padding:16px 18px">${done.length ? "No explicit numeric guidance was found on the analyzed calls." : "Analyze a few calls to build the scorecard."}</p>`}
       </section>
       <div class="srcs"><b>How grading works.</b> Targets are pulled from each call's snapshot, and kept only if the quote is in the transcript and the numbers are in the quote. They are compared with what the company later reported: revenue, GAAP EPS, gross and operating margin and capex from its 10-Q / 10-K on SEC EDGAR (as first reported), and adjusted EPS from Alpha Vantage, the same basis analysts use. Above = beat the top of the range; below = missed the bottom; met = hit a point estimate. Company-specific measures (organic growth, adjusted margins, free cash flow) are listed but not auto-graded, because no standard filing line matches them.</div>`;
-    const more = $("#more");
+    const more = q$("#more");
     if (more) more.addEventListener("click", async () => {
       more.disabled = true;
       const batch = todo.slice(0, 4);
       for (const [k, c] of batch.entries()) {
-        $("#moreprog").innerHTML = `<span class="spin"></span>Analyzing ${esc(c.label)} (${k + 1} of ${batch.length})…`;
+        q$("#moreprog").innerHTML = `<span class="spin"></span>Analyzing ${esc(c.label)} (${k + 1} of ${batch.length})…`;
         try { const d = await callData(co.ticker, c); results[recent.indexOf(c)] = d; }
-        catch (err) { $("#moreprog").textContent = err.message; if (err.status === 429) break; }
+        catch (err) { q$("#moreprog").textContent = err.message; if (err.status === 429) break; }
       }
       draw(results);
     });

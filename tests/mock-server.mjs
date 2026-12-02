@@ -88,7 +88,8 @@ const summary = {
 };
 
 const send = (res, code, body, type = "application/json") => { res.writeHead(code, { "Content-Type": type, "Access-Control-Allow-Origin": "*" }); res.end(typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body)); };
-http.createServer((req, res) => {
+http.createServer(async (req, res) => {
+  if (process.env.SLOW && /\/api\/(prices|sec\/concept|call)/.test(req.url)) await new Promise((r) => setTimeout(r, Number(process.env.SLOW)));
   const u = new URL(req.url, "http://x");
   const p = u.pathname;
   if (p === "/api.json") return send(res, 200, { api: `http://localhost:${PORT}` });
@@ -97,6 +98,7 @@ http.createServer((req, res) => {
   if (p === "/api/sec/concept") { const tag = u.searchParams.get("tag").split("/")[1]; return ["Revenues", "EarningsPerShareDiluted", "GrossProfit", "OperatingIncomeLoss", "PaymentsToAcquirePropertyPlantAndEquipment"].includes(tag) ? send(res, 200, concept(tag)) : send(res, 404, { error: "not found" }); }
   if (p === "/api/prices") return send(res, 200, prices());
   if (p === "/api/earnings") return send(res, 200, earnings);
+  if (p === "/api/ready") return send(res, 200, { companies: [{ ticker: "ACME", calls: 1 }] });
   if (p === "/api/call") {
     const q = u.searchParams.get("q");
     if (q === "2025Q3") return send(res, 200, { status: "ok", ticker: "ACME", quarter: q, transcript: { quarter: q, turns }, summary });

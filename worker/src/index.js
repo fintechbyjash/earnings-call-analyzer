@@ -10,6 +10,7 @@
 // GET /api/sec/concept?cik=&tag=        one XBRL concept (e.g. us-gaap/Revenues), cached 12 h
 // GET /api/prices?t=                    daily prices since 2010 (Yahoo Finance; Stooq fallback), cached 6 h
 // GET /api/earnings?t=                  Alpha Vantage EARNINGS: reported vs consensus EPS, report date and time
+// GET /api/ready                       companies already analyzed (open instantly), cached 5 min
 // GET /api/call?t=&q=YYYYQn[&cq=]       transcript (Alpha Vantage) + structured summary (Gemini), cached for good
 //                                       &cached=1 answers only from storage (never spends quota)
 //
@@ -56,6 +57,7 @@ export default {
       }
       if (p === "/api/prices") return await prices(url, ctx, cors);
       if (p === "/api/earnings") return json(await earnings(url, env), 200, cors, 600);
+      if (p === "/api/ready") return json(await ready(env, ctx), 200, cors, 300);
       if (p === "/api/call") return json(await call(req, url, env, ctx), 200, cors);
       return json({ error: "not found" }, 404, cors);
     } catch (e) {
@@ -238,6 +240,22 @@ async function verifyGitHubOidc(req, env) {
   const now = Date.now() / 1000;
   if (!ok || claims.iss !== "https://token.actions.githubusercontent.com" || claims.aud !== "earnings-call-api" || claims.repository !== env.GH_REPO
       || !(claims.exp > now) || !String(claims.workflow_ref || "").includes("/.github/workflows/fetch.yml@")) throw httpErr(403, "Token rejected.");
+}
+
+// ------------------------------------------------------------------ what's already analyzed
+async function ready(env, ctx) {
+  const key = new Request("https://cache.local/ready-v1");
+  const hit = await caches.default.match(key);
+  if (hit) return hit.json();
+  if (!env.CACHE) return { companies: [] };
+  const [earn, sums] = await Promise.all([env.CACHE.list({ prefix: "earn:", limit: 200 }), env.CACHE.list({ prefix: "sum:", limit: 1000 })]);
+  const calls = {};
+  for (const k of sums.keys) { const t = k.name.split(":")[1]; calls[t] = (calls[t] || 0) + 1; }
+  const companies = earn.keys.map((k) => k.name.slice(5)).map((t) => ({ ticker: t, calls: calls[t] || 0 }))
+    .sort((a, b) => b.calls - a.calls || (a.ticker < b.ticker ? -1 : 1)).slice(0, 16);
+  const body = { companies };
+  ctx.waitUntil(caches.default.put(key, new Response(JSON.stringify(body), { headers: { "Cache-Control": "public, max-age=300" } })));
+  return body;
 }
 
 // ------------------------------------------------------------------ one call: transcript + summary
