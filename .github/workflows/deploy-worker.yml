@@ -24,8 +24,13 @@ jobs:
         env:
           CF: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           ACC: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-XX
+          AV: ${{ secrets.ALPHAVANTAGE_API_KEY }}
+          GEM: ${{ secrets.GEMINI_API_KEY }}
+          GHT: ${{ secrets.GH_DISPATCH_TOKEN }}
+        run: |
+          [ -n "$AV" ]  || echo "::warning::ALPHAVANTAGE_API_KEY repo secret is missing - transcripts and EPS history won't load."
           [ -n "$GEM" ] || echo "::warning::GEMINI_API_KEY repo secret is missing - snapshots won't be written."
+          [ -n "$GHT" ] || echo "::warning::GH_DISPATCH_TOKEN repo secret is missing - the Worker can't start Alpha Vantage fetches."
           if [ -z "$CF" ] || [ -z "$ACC" ]; then
             echo "::error::Add the CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repo secrets (same values as the equity-coverage repo), then re-run."
             exit 1
